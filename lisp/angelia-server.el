@@ -265,8 +265,10 @@ Called from `angelia-server--end-session' before the row is removed."
        (when (and stderr-pipe (process-live-p stderr-pipe))
          (ignore-errors (delete-process stderr-pipe)))))
     ('file-watch
-     (let ((desc (plist-get state :descriptor)))
-       (when desc (ignore-errors (file-notify-rm-watch desc)))))))
+     (let ((desc (plist-get state :descriptor))
+           (timer (plist-get state :timer)))
+       (when desc (ignore-errors (file-notify-rm-watch desc)))
+       (when timer (cancel-timer timer))))))
 
 (defun angelia-server--end-session (conn session)
   "Emit a terminal `kind: \"end\"' event for SESSION and drop its state row.
@@ -333,9 +335,13 @@ CONN is the connection context, passed verbatim to every handler."
         (error
          (angelia-server--log-error err)
          (when (angelia-server--has-id-p id)
-           (angelia-server--write-frame
-            (angelia-server--make-error id -32603
-                                        (error-message-string err))))))))))
+           ;; The error symbol lets the client tell "no such file" from other
+           ;; failures without parsing the message.
+           (let ((data (make-hash-table :test #'equal)))
+             (puthash "kind" (symbol-name (car err)) data)
+             (angelia-server--write-frame
+              (angelia-server--make-error id -32603
+                                          (error-message-string err) data))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Process filter (binds stdin bytes -> dispatch).
@@ -401,12 +407,39 @@ CONN is the connection context, passed verbatim to every handler."
     h))
 
 (defun angelia-server--builtin-version (_conn _params)
-  "Reply with the server source SHA1, Emacs version, and PID."
+  "Reply with the server source SHA1, Emacs version, PID, shell and home."
   (let ((h (make-hash-table :test #'equal)))
     (puthash "sha1" (or angelia-server--source-sha1 :null) h)
     (puthash "emacs_version" emacs-version h)
     (puthash "pid" (emacs-pid) h)
+    (puthash "shell" (or (getenv "SHELL") "") h)
+    (puthash "home" (expand-file-name "~") h)
     h))
+
+(defun angelia-server--builtin-path-index (_conn _params)
+  "Reply with PATH and the executables in it, so the client need not probe.
+Returns {path: [DIR...], dirs: {DIR: [NAME...]}}."
+  (let ((dirs (make-hash-table :test #'equal))
+        (result (make-hash-table :test #'equal))
+        (path (delete-dups
+               (delq nil
+                     (mapcar (lambda (d)
+                               (and (file-name-absolute-p d)
+                                    (directory-file-name (expand-file-name d))))
+                             (split-string (or (getenv "PATH") "")
+                                           path-separator t))))))
+    (dolist (dir path)
+      (puthash dir
+               (vconcat
+                (let ((default-directory (file-name-as-directory dir)))
+                  (cl-remove-if-not
+                   (lambda (n) (and (file-executable-p n)
+                                    (not (file-directory-p n))))
+                   (ignore-errors (directory-files dir nil nil t)))))
+               dirs))
+    (puthash "path" (vconcat path) result)
+    (puthash "dirs" dirs result)
+    result))
 
 (defun angelia-server--builtin-info (_conn _params)
   "Reply with version + uptime + PID + hostname + available backends."
@@ -550,6 +583,7 @@ LSP programs after the load, so the client can confirm what was applied."
 (angelia-server-register-method "server/ping"    #'angelia-server--builtin-ping)
 (angelia-server-register-method "server/version" #'angelia-server--builtin-version)
 (angelia-server-register-method "server/info"    #'angelia-server--builtin-info)
+(angelia-server-register-method "server/path-index" #'angelia-server--builtin-path-index)
 (angelia-server-register-method "server/load-config" #'angelia-server--builtin-load-config)
 (angelia-server-register-method "server/lsp-programs" #'angelia-server--builtin-lsp-programs)
 (angelia-server-register-method "session/close"  #'angelia-server--builtin-session-close)
@@ -582,6 +616,52 @@ METHOD is the calling method name (for error reporting only)."
                                          (file-attribute-modification-time attrs))
              h)
     (puthash "mode"  (file-attribute-modes attrs) h)
+    ;; `mtime' is for people; these keep the full precision, which is what
+    ;; detects two edits within one millisecond or second.
+    (puthash "mtime_ns" (angelia-server--time-ns
+                         (file-attribute-modification-time attrs)) h)
+    (puthash "ctime_ns" (angelia-server--time-ns
+                         (file-attribute-status-change-time attrs)) h)
+    (puthash "nlink" (file-attribute-link-number attrs) h)
+    (puthash "uid" (file-attribute-user-id attrs) h)
+    (puthash "gid" (file-attribute-group-id attrs) h)
+    (when (stringp (car attrs)) (puthash "target" (car attrs) h))
+    h))
+
+(defun angelia-server--time-ns (time)
+  "Return TIME as integer nanoseconds since the epoch."
+  (car (time-convert time 1000000000)))
+
+(defun angelia-server--file-stat (_conn params)
+  "Answer every existence and permission question about PARAMS->path at once.
+Returns booleans plus `attrs' (null when the file does not exist).  `attrs'
+describes the link itself for a symlink; the booleans and `content_mtime_ns',
+the mtime a buffer visiting the file has to match, follow it."
+  (let* ((path (angelia-server--require-string-path "file/stat" params))
+         (attrs (file-attributes path 'string))
+         (ids (and attrs (file-attributes path 'integer)))
+         (h (make-hash-table :test #'equal)))
+    (dolist (probe '(("exists" . file-exists-p)
+                     ("directory" . file-directory-p)
+                     ("accessible_directory" . file-accessible-directory-p)
+                     ("regular" . file-regular-p)
+                     ("readable" . file-readable-p)
+                     ("writable" . file-writable-p)
+                     ("executable" . file-executable-p)))
+      (puthash (car probe) (if (funcall (cdr probe) path) t :false) h))
+    (when (file-exists-p path)
+      (puthash "content_mtime_ns"
+               (angelia-server--time-ns
+                (file-attribute-modification-time
+                 (if (stringp (car attrs))
+                     (file-attributes (file-truename path))
+                   attrs)))
+               h))
+    (let ((a (and attrs (angelia-server--attrs-hash attrs))))
+      (when a
+        (puthash "uid_number" (file-attribute-user-id ids) a)
+        (puthash "gid_number" (file-attribute-group-id ids) a))
+      (puthash "attrs" (or a :null) h))
     h))
 
 (defconst angelia-server--default-chunk-size (* 64 1024)
@@ -591,7 +671,8 @@ METHOD is the calling method name (for error reporting only)."
   "Streamed read.  Returns `{session, size}'; the file bytes follow as a
 sequence of `session/event {kind: \"chunk\", data: STR-base64}'
 notifications terminated by `kind: \"end\"'.  Optional `chunk-size'
-overrides `angelia-server--default-chunk-size'.
+overrides `angelia-server--default-chunk-size', and `limit' stops after that
+many bytes.  `attrs' in the reply are those of the file that is being read.
 
 Emission is deferred via `run-at-time' so the JSON-RPC response reaches
 the client BEFORE its chunks do; otherwise the client would receive
@@ -600,16 +681,25 @@ events for a session it has not yet registered a callback for."
          (chunk-size (or (and (hash-table-p params)
                               (gethash "chunk-size" params))
                          angelia-server--default-chunk-size))
-         (attrs (file-attributes path))
+         (limit (and (hash-table-p params) (gethash "limit" params)))
+         ;; Follow symlinks: a link's own size is the length of its target name.
+         (attrs (file-attributes (file-truename path) 'string))
          (size (and attrs (file-attribute-size attrs))))
     (unless attrs
-      (error "file/read: not found: %s" path))
+      (signal 'file-missing (list (format "file/read: not found: %s" path))))
+    (when (eq t (file-attribute-type attrs))
+      (signal 'file-error (list (format "file/read: is a directory: %s" path))))
+    (unless (file-readable-p path)
+      (signal 'permission-denied
+              (list (format "file/read: permission denied: %s" path))))
+    (when (integerp limit) (setq size (min size limit)))
     (let ((session (angelia-server--make-session-id))
           (result (make-hash-table :test #'equal)))
       (angelia-server--register-session
        session (list :kind 'file-read :path path :size size))
       (puthash "session" session result)
       (puthash "size" size result)
+      (puthash "attrs" (angelia-server--attrs-hash attrs) result)
       (let ((offset 0))
         (cl-labels
             ((step ()
@@ -644,33 +734,113 @@ events for a session it has not yet registered a callback for."
                       (angelia-server--send-session-event
                        conn session "error" p))
                     (angelia-server--end-session conn session))))))
-          (run-at-time 0.005 nil #'step)))
+          (run-at-time 0 nil #'step)))
       result)))
+
+(defconst angelia-server--upload-prefix ".angelia-write-"
+  "Name prefix of the temporary files uploads are collected in.")
+
+(defun angelia-server--upload-file-p (file)
+  "Return nil unless FILE is one of our upload files.
+The value is `new' when the save creates its target, `old' when it replaces it."
+  (let ((name (file-name-nondirectory (or file ""))))
+    (cond ((string-prefix-p (concat angelia-server--upload-prefix "new-") name) 'new)
+          ((string-prefix-p angelia-server--upload-prefix name) 'old))))
+
+(defun angelia-server--begin-write (method params)
+  "Prepare a write to PARAMS->path; return a plist (:path :tmp :in-place).
+Symlinks are followed, so the save changes the file and not the link.  With
+PARAMS->append the temp file starts out as a copy of the current contents.
+METHOD is the calling method name, for errors."
+  (let* ((path (file-truename (angelia-server--require-string-path method params)))
+         (append (eq t (gethash "append" params)))
+         (dir (file-name-directory path))
+         (attrs (file-attributes path 'integer)))
+    (unless (file-directory-p dir)
+      (signal 'file-missing
+              (list (format "%s: parent directory does not exist: %s" method dir))))
+    (when (eq t (file-attribute-type attrs))
+      (signal 'file-error (list (format "%s: is a directory: %s" method path))))
+    (unless (file-writable-p path)
+      (signal 'permission-denied
+              (list (format "%s: permission denied: %s" method path))))
+    (let* ((dir-ok (file-writable-p dir))
+           (tmp (make-temp-file
+                 (expand-file-name
+                  (concat angelia-server--upload-prefix (unless attrs "new-"))
+                  (if dir-ok dir temporary-file-directory))))
+           (tmp-gid (file-attribute-group-id (file-attributes tmp 'integer))))
+      (when (and append attrs)
+        (copy-file path tmp t))
+      (list :path path :tmp tmp
+            ;; A rename gives the target a new inode.  Where that would lose
+            ;; hard links or the owner, overwrite the contents instead.
+            :in-place (and attrs
+                           (or (not dir-ok)
+                               (> (file-attribute-link-number attrs) 1)
+                               (/= (file-attribute-user-id attrs) (user-uid))
+                               (/= (file-attribute-group-id attrs) tmp-gid)))))))
+
+(defun angelia-server--append-bytes (bytes file)
+  "Append the unibyte string BYTES to FILE unchanged."
+  (let ((coding-system-for-write 'no-conversion))
+    (write-region bytes nil file t 'silent)))
+
+(defun angelia-server--commit-write (write)
+  "Move the temp file of WRITE, from `--begin-write', onto its target.
+Keeps the permissions of an existing target; a new file gets the default ones.
+Returns the target's new attributes as a hash."
+  (let ((path (plist-get write :path))
+        (tmp (plist-get write :tmp)))
+    (cond
+     ((plist-get write :in-place)
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally tmp)
+        (let ((coding-system-for-write 'no-conversion))
+          (write-region (point-min) (point-max) path nil 'silent)))
+      (delete-file tmp))
+     (t
+      (if (file-exists-p path)
+          (progn
+            (ignore-errors
+              (set-file-extended-attributes tmp (file-extended-attributes path)))
+            (set-file-modes tmp (file-modes path)))
+        (set-file-modes tmp (logand #o666 (default-file-modes))))
+      (rename-file tmp path t)))
+    (angelia-server--attrs-hash (file-attributes path 'string))))
+
+(defun angelia-server--file-write (_conn params)
+  "Write PARAMS->data (base64) to PARAMS->path in one request.
+For contents that fit one chunk; larger ones use the `file/write-open' flow.
+Returns {written, attrs}."
+  (let* ((bytes (base64-decode-string (gethash "data" params)))
+         (write (angelia-server--begin-write "file/write" params))
+         (h (make-hash-table :test #'equal)))
+    (unwind-protect
+        (progn
+          (angelia-server--append-bytes bytes (plist-get write :tmp))
+          (puthash "attrs" (angelia-server--commit-write write) h)
+          (puthash "written" (length bytes) h))
+      (ignore-errors (delete-file (plist-get write :tmp))))
+    h))
 
 (defun angelia-server--file-write-open (_conn params)
   "Open an atomic chunked write to PARAMS->path of declared PARAMS->size bytes.
-Returns `{session}'.  Bytes are buffered into a sibling temp file in the
-target's directory; `file/write-finish' renames it into place atomically.
-If the session is closed without finishing, `--cleanup-session' deletes
-the temp file."
-  (let* ((path (angelia-server--require-string-path "file/write-open" params))
-         (size (and (hash-table-p params) (gethash "size" params)))
-         (dir (file-name-directory path)))
+Returns `{session}'.  Bytes are buffered into a temp file;
+`file/write-finish' puts it into place.  If the session is closed without
+finishing, `--cleanup-session' deletes the temp file."
+  (let ((size (and (hash-table-p params) (gethash "size" params))))
+    (angelia-server--require-string-path "file/write-open" params)
     (unless (integerp size)
       (error "file/write-open: missing integer `size' parameter"))
-    (unless (file-directory-p dir)
-      (error "file/write-open: parent directory does not exist: %s" dir))
-    (let* ((tmp (make-temp-file
-                 (expand-file-name ".angelia-write-" dir)))
-           (session (angelia-server--make-session-id))
-           (result (make-hash-table :test #'equal)))
+    (let ((write (angelia-server--begin-write "file/write-open" params))
+          (session (angelia-server--make-session-id))
+          (result (make-hash-table :test #'equal)))
       (angelia-server--register-session
        session
-       (list :kind 'file-write
-             :path path
-             :tmp tmp
-             :expected-size size
-             :written-so-far 0))
+       (append (list :kind 'file-write :expected-size size :written-so-far 0)
+               write))
       (puthash "session" session result)
       result)))
 
@@ -687,9 +857,8 @@ Returns `{accepted: N}' where N is the running byte count."
       (error "file/write-chunk: missing string `data' parameter"))
     (let* ((bytes (base64-decode-string b64))
            (tmp (plist-get state :tmp))
-           (running (+ (plist-get state :written-so-far) (length bytes)))
-           (coding-system-for-write 'binary))
-      (write-region bytes nil tmp t 'silent)
+           (running (+ (plist-get state :written-so-far) (length bytes))))
+      (angelia-server--append-bytes bytes tmp)
       ;; plist-put mutates in place for existing keys, but we re-store the
       ;; (possibly new) head defensively.
       (puthash session
@@ -700,8 +869,8 @@ Returns `{accepted: N}' where N is the running byte count."
         h))))
 
 (defun angelia-server--file-write-finish (conn params)
-  "Atomically rename the tmp file for PARAMS->session into its target path.
-Ends the session (emitting `kind: \"end\"') and returns `{written: N}'.
+  "Put the tmp file for PARAMS->session into place at its target path.
+Ends the session (emitting `kind: \"end\"') and returns `{written, attrs}'.
 If the running byte count differs from the declared size, signals an
 error and leaves the tmp file in place for `--cleanup-session' to drop."
   (let* ((session (and (hash-table-p params) (gethash "session" params)))
@@ -709,24 +878,21 @@ error and leaves the tmp file in place for `--cleanup-session' to drop."
     (unless (and (stringp session) state
                  (eq (plist-get state :kind) 'file-write))
       (error "file/write-finish: unknown or wrong-kind session: %S" session))
-    (let ((tmp (plist-get state :tmp))
-          (path (plist-get state :path))
-          (expected (plist-get state :expected-size))
-          (written (plist-get state :written-so-far)))
+    (let ((expected (plist-get state :expected-size))
+          (written (plist-get state :written-so-far))
+          (h (make-hash-table :test #'equal)))
       (unless (equal expected written)
         (error "file/write-finish: size mismatch (declared=%S written=%S)"
                expected written))
-      ;; `rename-file' with OK-IF-ALREADY-EXISTS=t overwrites atomically.
-      (rename-file tmp path t)
+      (puthash "attrs" (angelia-server--commit-write state) h)
+      (puthash "written" written h)
       ;; tmp is gone; clear it from state so cleanup doesn't try to delete
       ;; the now-renamed target file.
       (puthash session
                (plist-put state :tmp nil)
                angelia-server--sessions)
       (angelia-server--end-session conn session)
-      (let ((h (make-hash-table :test #'equal)))
-        (puthash "written" written h)
-        h))))
+      h)))
 
 (defun angelia-server--file-exists (_conn params)
   "Return t when PARAMS->path exists, nil otherwise."
@@ -742,7 +908,8 @@ error and leaves the tmp file in place for `--cleanup-session' to drop."
   "Return a hash of stat info for PARAMS->path."
   (let* ((path (angelia-server--require-string-path "file/attributes" params))
          (attrs (file-attributes path 'string)))
-    (unless attrs (error "file/attributes: not found: %s" path))
+    (unless attrs
+      (signal 'file-missing (list (format "file/attributes: not found: %s" path))))
     (angelia-server--attrs-hash attrs)))
 
 (defun angelia-server--file-list-dir (_conn params)
@@ -865,24 +1032,15 @@ nil time means now.  Returns t."
 
 (defun angelia-server--file-list-dir-attrs (_conn params)
   "List PARAMS->path with full attributes per entry.
-Returns {entries: [{name, type, size, mode, mtime}, ...]}."
+Returns {entries: [{name, type, size, mode, mtime, ...}, ...]}."
   (let* ((path (angelia-server--require-string-path "file/list-dir-attrs" params))
          (entries (directory-files-and-attributes path nil nil 'nosort 'string))
          (result-entries
           (mapcar
            (lambda (e)
              (let* ((name (car e))
-                    (attrs (cdr e))
-                    (h (make-hash-table :test #'equal)))
+                    (h (angelia-server--attrs-hash (cdr e))))
                (puthash "name" name h)
-               (puthash "type"  (angelia-server--attr-type attrs) h)
-               (when (file-attribute-size attrs)
-                 (puthash "size" (file-attribute-size attrs) h))
-               (puthash "mode"  (file-attribute-modes attrs) h)
-               (puthash "mtime" (format-time-string
-                                 "%FT%T.%3N%z"
-                                 (file-attribute-modification-time attrs))
-                        h)
                h))
            entries))
          (result (make-hash-table :test #'equal)))
@@ -926,12 +1084,20 @@ name plus a `created' of the new, so the client's `file-notify-callback' (which
 drops a bare `renamed') still sees both halves.  `stopped' ends the session."
   (lambda (event)
     ;; EVENT = (DESCRIPTOR ACTION FILE [FILE1]).
-    (let ((action (nth 1 event))
-          (file   (nth 2 event))
-          (file1  (nth 3 event)))
+    (let* ((action (nth 1 event))
+           (file   (nth 2 event))
+           (file1  (nth 3 event))
+           (upload (angelia-server--upload-file-p file)))
       (condition-case err
           (pcase action
             ('stopped (angelia-server--end-session conn session))
+            ;; Our own upload file is an implementation detail: report the save
+            ;; it is renamed into, and nothing else about it.
+            ((and 'renamed (guard upload))
+             (when file1
+               (angelia-server--emit-fsevent
+                conn session (if (eq upload 'new) "created" "changed") file1)))
+            ((guard upload) nil)
             ('renamed
              (angelia-server--emit-fsevent conn session "deleted" file)
              (when file1
@@ -939,6 +1105,46 @@ drops a bare `renamed') still sees both halves.  `stopped' ends the session."
             (_ (angelia-server--emit-fsevent
                 conn session (symbol-name action) file)))
         (error (angelia-server--log-error err))))))
+
+(defvar angelia-server--native-watch (featurep 'dbusbind)
+  "Non-nil when this Emacs can deliver file-notify events in batch mode.
+Only builds with D-Bus support read the event queue there; the others would
+read stdin instead, so directories are polled on them.")
+
+(defconst angelia-server--poll-interval 2
+  "Seconds between looks at a directory that has to be polled.")
+
+(defun angelia-server--directory-snapshot (dir)
+  "Return a hash of NAME -> (MTIME SIZE INODE) for the entries of DIR."
+  (let ((h (make-hash-table :test #'equal)))
+    (dolist (e (ignore-errors
+                 (directory-files-and-attributes
+                  dir nil directory-files-no-dot-files-regexp t)))
+      (puthash (car e)
+               (list (file-attribute-modification-time (cdr e))
+                     (file-attribute-size (cdr e))
+                     (file-attribute-inode-number (cdr e)))
+               h))
+    h))
+
+(defun angelia-server--poll-directory (dir callback)
+  "Call CALLBACK with file-notify style events for changes in DIR.
+Returns the polling timer."
+  (let ((old (angelia-server--directory-snapshot dir)))
+    (run-at-time
+     angelia-server--poll-interval angelia-server--poll-interval
+     (lambda ()
+       (let ((new (angelia-server--directory-snapshot dir)))
+         (cl-flet ((emit (action name)
+                     (funcall callback (list nil action (expand-file-name name dir)))))
+           (maphash (lambda (name sig)
+                      (let ((was (gethash name old)))
+                        (cond ((null was) (emit 'created name))
+                              ((not (equal was sig)) (emit 'changed name)))))
+                    new)
+           (maphash (lambda (name _) (unless (gethash name new) (emit 'deleted name)))
+                    old))
+         (setq old new))))))
 
 (defun angelia-server--file-watch (conn params)
   "Watch PARAMS->path (a directory) and stream changes as session events.
@@ -951,11 +1157,13 @@ basename on its side, so this watches the whole directory."
          (flags (angelia-server--watch-flags flag-strs))
          (session (angelia-server--make-session-id))
          (result (make-hash-table :test #'equal))
-         (desc (file-notify-add-watch
-                path flags
-                (angelia-server--make-watch-callback conn session))))
+         (callback (angelia-server--make-watch-callback conn session)))
     (angelia-server--register-session
-     session (list :kind 'file-watch :descriptor desc :path path))
+     session
+     (append (list :kind 'file-watch :path path)
+             (if angelia-server--native-watch
+                 (list :descriptor (file-notify-add-watch path flags callback))
+               (list :timer (angelia-server--poll-directory path callback)))))
     (angelia-server--log "file/watch: session=%s path=%s flags=%S"
                          session path flags)
     (puthash "session" session result)
@@ -1095,6 +1303,8 @@ Returns t."
     h))
 
 (angelia-server-register-method "file/read"             #'angelia-server--file-read)
+(angelia-server-register-method "file/stat"             #'angelia-server--file-stat)
+(angelia-server-register-method "file/write"            #'angelia-server--file-write)
 (angelia-server-register-method "file/write-open"       #'angelia-server--file-write-open)
 (angelia-server-register-method "file/write-chunk"      #'angelia-server--file-write-chunk)
 (angelia-server-register-method "file/write-finish"     #'angelia-server--file-write-finish)
@@ -1598,15 +1808,18 @@ they are literals unless backslashed -- in ERE they are operators)."
          (ignore-errors (delete-file sock)))
        t))))
 
+(defconst angelia-server--usable-term
+  "case \"$TERM\" in \"\"|dumb) TERM=xterm-256color;; esac; export TERM; "
+  "Shell snippet that replaces a missing or `dumb' TERM.")
+
 (defun angelia-server--tmux-session-name (name)
   "Return the tmux session name reserved for persisted NAME."
   (concat "angelia-" name))
 
 (defun angelia-server--make-backend-tmux ()
   "Return the tmux backend struct.
-The wrapper forces `TERM' to a known-good value because the server's
-inherited TERM is typically `dumb' (no terminfo entry), and tmux refuses
-to attach to a terminal it cannot clear."
+The wrapper forces `TERM' to a known-good value: Emacs gives its child processes
+TERM=dumb, and tmux refuses to attach to a terminal it cannot clear."
   (angelia-server--proc-backend-create
    :name "tmux"
    :binary "tmux"
@@ -1616,7 +1829,7 @@ to attach to a terminal it cannot clear."
            (cmd-str (mapconcat #'shell-quote-argument argv " ")))
        (list "sh" "-c"
              (format
-              "export TERM=${TERM:-xterm-256color}; tmux has-session -t %s 2>/dev/null || tmux new-session -d -s %s %s; exec tmux attach -t %s"
+              (concat angelia-server--usable-term "tmux has-session -t %s 2>/dev/null || tmux new-session -d -s %s %s; exec tmux attach -t %s")
               (shell-quote-argument sess)
               (shell-quote-argument sess)
               cmd-str
@@ -1624,7 +1837,7 @@ to attach to a terminal it cannot clear."
    :reattach
    (lambda (name)
      (list "sh" "-c"
-           (format "export TERM=${TERM:-xterm-256color}; exec tmux attach -t %s"
+           (format (concat angelia-server--usable-term "exec tmux attach -t %s")
                    (shell-quote-argument
                     (angelia-server--tmux-session-name name)))))
    :list-fn
@@ -1633,10 +1846,11 @@ to attach to a terminal it cannot clear."
        (with-temp-buffer
          (when (zerop (call-process
                        "tmux" nil t nil
-                       "list-sessions" "-F"
-                       "#{session_name}\t#{?session_attached,1,0}"))
+                       ;; One name per line.  tmux prints control characters
+                       ;; such as TAB as `_' unless the locale is UTF-8.
+                       "list-sessions" "-F" "#{session_name}"))
            (goto-char (point-min))
-           (while (re-search-forward "^angelia-\\([^\t]+\\)\t" nil t)
+           (while (re-search-forward "^angelia-\\(.+\\)$" nil t)
              (push (list (match-string 1) t) result))))
        result))
    :kill-fn
@@ -1650,8 +1864,8 @@ to attach to a terminal it cannot clear."
 
 (defun angelia-server--make-backend-screen ()
   "Return the GNU screen backend struct.
-The wrapper forces `TERM' to a known-good value because the server's
-inherited TERM is typically `dumb', which screen cannot drive."
+The wrapper forces `TERM' to a known-good value: Emacs gives its child
+processes TERM=dumb, which screen cannot drive."
   (angelia-server--proc-backend-create
    :name "screen"
    :binary "screen"
@@ -1661,7 +1875,7 @@ inherited TERM is typically `dumb', which screen cannot drive."
            (cmd-str (mapconcat #'shell-quote-argument argv " ")))
        (list "sh" "-c"
              (format
-              "export TERM=${TERM:-xterm-256color}; screen -ls %s >/dev/null 2>&1 || screen -dmS %s %s; exec screen -x %s"
+              (concat angelia-server--usable-term "screen -ls %s >/dev/null 2>&1 || screen -dmS %s %s; exec screen -x %s")
               (shell-quote-argument sess)
               (shell-quote-argument sess)
               cmd-str
@@ -1669,7 +1883,7 @@ inherited TERM is typically `dumb', which screen cannot drive."
    :reattach
    (lambda (name)
      (list "sh" "-c"
-           (format "export TERM=${TERM:-xterm-256color}; exec screen -x %s"
+           (format (concat angelia-server--usable-term "exec screen -x %s")
                    (shell-quote-argument
                     (angelia-server--screen-session-name name)))))
    :list-fn
@@ -1725,13 +1939,32 @@ and other non-Linux hosts), then falls back to /proc/PID/fd/0 on Linux."
   (or (getenv "ANGELIA_STDIN_FIFO")
       (format "/proc/%d/fd/0" (emacs-pid))))
 
+(defun angelia-server--streaming-p ()
+  "Return non-nil while a file is being streamed to the client.
+Every chunk re-arms a timer, and a timer does not end the wait of the main loop:
+at its normal interval, a large read would stall 0.1 s between chunks."
+  (cl-loop for state being the hash-values of angelia-server--sessions
+           thereis (eq (plist-get state :kind) 'file-read)))
+
+(defun angelia-server--read-notifications ()
+  "Deliver pending file-notify events to their callbacks.
+They sit in the input queue, which `accept-process-output' never reads.  Without
+D-Bus support `read-event' would read stdin in batch mode instead of that queue,
+so such builds poll; see `angelia-server--file-watch'."
+  (when (and angelia-server--native-watch
+             (cl-loop for state being the hash-values of angelia-server--sessions
+                      thereis (plist-get state :descriptor)))
+    (while (read-event nil nil 0.001))))
+
 (defun angelia-server-main ()
   "Entry point invoked from `emacs --batch -l server.el -f angelia-server-main'.
 Spawns a `cat' subprocess reading our stdin (via ANGELIA_STDIN_FIFO on macOS,
 /proc/PID/fd/0 on Linux) so we can drive an async event loop with
 `accept-process-output'.  Returns when stdin closes or `angelia-server--quit-flag'
 is set."
-  (setq angelia-server--start-time (current-time)
+  (setq create-lockfiles nil            ; lock files of our own uploads are noise
+        read-process-output-max (* 1024 1024) ; the default is 4 KB per read
+        angelia-server--start-time (current-time)
         angelia-server--inbuf (unibyte-string)
         angelia-server--quit-flag nil
         tempus-debug (and (getenv "ANGELIA_DEBUG") t)
@@ -1758,7 +1991,8 @@ is set."
     (unwind-protect
         (while (and (not angelia-server--quit-flag)
                     (process-live-p proc))
-          (accept-process-output proc 0.1))
+          (accept-process-output proc (if (angelia-server--streaming-p) 0.001 0.1))
+          (angelia-server--read-notifications))
       (when (process-live-p proc)
         (delete-process proc))
       (angelia-server--log "shutdown"))))

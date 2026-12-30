@@ -100,7 +100,9 @@ plumbing is still exercised but event delivery cannot be observed."
                                    dir '(change) (lambda (_e) (setq hit t))))
                        (write-region "x" nil (expand-file-name "p" dir) nil 'silent)
                        (with-timeout (2 nil)
-                         (while (not hit) (accept-process-output nil 0.05)))
+                         ;; Batch Emacs only delivers these events when
+                         ;; something reads the input queue.
+                         (while (not hit) (read-event nil nil 0.05)))
                        hit)
                    (when desc (ignore-errors (file-notify-rm-watch desc)))
                    (ignore-errors (delete-directory dir t)))))))

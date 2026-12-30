@@ -113,8 +113,7 @@ When PERSIST is nil, BACKEND is ignored."
                (angelia-client-proc--backend-string
                 (or backend angelia-client-default-persistence-backend))
                params))
-    (let* ((result (jsonrpc-request (angelia-client--conn-jsonrpc conn)
-                                    'proc/start params))
+    (let* ((result (angelia-client--request conn 'proc/start params))
            (session (plist-get result :session))
            (pid (plist-get result :pid)))
       (unless (stringp session)
@@ -294,8 +293,7 @@ Returns a handle."
     (puthash "name" name params)
     (when backend
       (puthash "backend" (angelia-client-proc--backend-string backend) params))
-    (let* ((result (jsonrpc-request (angelia-client--conn-jsonrpc conn)
-                                    'proc/reattach params))
+    (let* ((result (angelia-client--request conn 'proc/reattach params))
            (session (plist-get result :session))
            (pid (plist-get result :pid)))
       (unless (stringp session)
@@ -372,8 +370,7 @@ unibyte strings; for unbounded output use the async path instead."
                        (encode-coding-string stdin 'utf-8 t)
                      stdin)))
         (puthash "stdin" (base64-encode-string bytes t) params)))
-    (let* ((result (jsonrpc-request (angelia-client--conn-jsonrpc conn)
-                                    'proc/exec params))
+    (let* ((result (angelia-client--request conn 'proc/exec params))
            (session (plist-get result :session)))
       (unless (stringp session)
         (signal 'angelia-client-session-error
@@ -396,11 +393,12 @@ unibyte strings; for unbounded output use the async path instead."
        (lambda (_p)
          (unless exit-info
            (setq exit-info '(:code nil :signal nil)))))
-      (with-timeout ((or timeout angelia-client-exec-timeout)
-                     (angelia-client-close-session host session)
-                     (error "proc/exec timed out: %S" argv))
-        (while (null exit-info)
-          (accept-process-output nil 0.05)))
+      (angelia-client--await-session
+       conn (lambda () exit-info) (or timeout angelia-client-exec-timeout)
+       (format "proc/exec %S" argv)
+       (lambda () (angelia-client-close-session host session)))
+      ;; The command may have changed files after the request was answered.
+      (angelia-client--note-change)
       (let ((stdout (apply #'concat (nreverse stdout-acc)))
             (stderr (apply #'concat (nreverse stderr-acc)))
             (code (plist-get exit-info :code)))
@@ -438,8 +436,7 @@ string and delete the pipe (so `process-status' flips to closed and
                  do (puthash (if (keywordp k) (substring (symbol-name k) 1) k)
                              v h))
         (puthash "env" h params)))
-    (let* ((result (jsonrpc-request (angelia-client--conn-jsonrpc conn)
-                                    'proc/exec params))
+    (let* ((result (angelia-client--request conn 'proc/exec params))
            (session (plist-get result :session))
            (pid (plist-get result :pid)))
       (unless (stringp session)
@@ -448,7 +445,11 @@ string and delete the pipe (so `process-status' flips to closed and
       (process-put proc 'angelia-host host)
       (process-put proc 'angelia-session session)
       (process-put proc 'angelia-pid pid)
-      (angelia-client-register-session
+      ;; Deferred: callers set the sentinel or filter after this returns, and
+      ;; the output and exit of a fast command may have arrived already.  Until
+      ;; it is registered, the session's events stay queued.
+      (angelia-client--defer
+       #'angelia-client-register-session
        conn session
        (lambda (kind p)
          (pcase kind

@@ -17,6 +17,8 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - `tests/test-server-unit.el` (Layer 0) — no SSH.
 - `tests/test-transport.el` (Layer 1) — SSH localhost.
 - `tests/test-file-ops.el` (Layer 2) — find-file / dired / large file.
+- `tests/test-remote.el` — end-to-end behaviour, touching the target only through Angelia; also `make test-remote HOST=myhost [DIR=/dir]` against a real host, confined to one new directory.
+- `tests/test-lsp-mode.el` — the real lsp-mode against `tests/fake-lsp-server.el`; skipped unless lsp-mode is on `load-path`.
 - `tests/test-helpers.el`, `tests/run-all.el` — shared utilities and runner.
 
 ## Hard rules
@@ -26,11 +28,17 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 3. **Async event loop on the server.** `(while (not quit-flag) (accept-process-output nil 0.1))` — never synchronous read-respond. Every method handler is `(lambda (conn params) …)` — pass `conn` even when no handler uses it. That's what makes future LSP-proxy / PTY / streaming features cost-free; we don't build them now, but the shape costs nothing.
 4. **Do NOT use:** `emacs --daemon` (detaches from stdio), TRAMP (the point is to replace it), TCP/UDP ports, `url.el` or HTTP, external JSON tools (jq, python). SSH stdio + native JSON only.
 5. **SSH host strings are opaque.** Pass them straight to `ssh`. Never parse them yourself — `~/.ssh/config` aliases, jump hosts, `user@host:port`, key files, etc. all work transparently if you don't touch the string.
-   - **Route every remote command through `angelia-client--login-wrap`** (lisp/angelia-client-deploy.el), never a hardcoded `bash --login -c`. `ssh host CMD` runs CMD under the remote's *default* login shell, **non-login**; that shell may not put emacs on `PATH` on a bare `-c`. `login-wrap` detects the shell family (`echo $SHELL`, cached) and loads the login env *its* way before `exec bash`: **csh/tcsh** → source `/etc/csh.login` + `~/.login` (path_helper → PATH); **zsh** (modern macOS default) → source `/etc/zprofile` + `~/.zprofile` (this is the *only* place `brew shellenv` puts `/opt/homebrew/bin` on PATH, and `bash --login` never reads it); **sh/bash** → `bash --login`. Every login-file `source` redirects its own stdout/stderr to `/dev/null` so a noisy profile can't corrupt the JSON-RPC stream. Wrapped commands must contain **no single quotes** (csh single-quoting is literal).
+   - **Route every remote command through `angelia-client--login-wrap`** (lisp/angelia-client-deploy.el), never a hardcoded `bash --login -c`. `ssh host CMD` runs CMD under the remote's *default* login shell, **non-login**; that shell may not put emacs on `PATH` on a bare `-c`. `login-wrap` detects the shell family (`echo $SHELL`, cached; `angelia-client--login-wrap-any` lets the remote side decide it when it is not known yet, which saves an ssh login) and loads the login env *its* way before `exec bash`: **csh/tcsh** → source `/etc/csh.login` + `~/.login` (path_helper → PATH); **zsh** (modern macOS default) → source `/etc/zprofile` + `~/.zprofile` (this is the *only* place `brew shellenv` puts `/opt/homebrew/bin` on PATH, and `bash --login` never reads it); **sh/bash** → `bash --login`. Every login-file `source` redirects its own stdout/stderr to `/dev/null` so a noisy profile can't corrupt the JSON-RPC stream. Wrapped commands must contain **no single quotes** (csh single-quoting is literal).
 6. **Base64 everything.** All file content over the wire is base64-encoded in both directions. No exceptions — null bytes, invalid UTF-8, and JSON edge cases all go away.
 7. **Every `.el` file starts with `;;; -*- lexical-binding: t; -*-`.** No exceptions, source or test.
 8. **Symbol prefixes:** `angelia-server--` (private) / `angelia-server-` (public) on the remote; `angelia-client--` / `angelia-client-` on the local. Don't mix them.
 9. **`shell-quote-argument` every remote path** you pass to a shell command.
+
+## Requests and waiting
+
+- **Never call `jsonrpc-request`.** Send with `angelia-client--request` (or `angelia-client-call`) and wait with `angelia-client--wait-until` / `--await-session`. `jsonrpc-request` leaves its wait with a `throw`, which loses nested requests and any event behind the reply. User callbacks go through `angelia-client--defer`, never straight from the process filter.
+- **"No answer" is never "no such file".** Existence and attribute checks signal when the host cannot be reached. Checks that protect data (change on disk, missing file) pass `fresh` to `angelia-client-files--stat`.
+- **Bind `default-directory` to a local directory** around anything that starts a local process such as ssh; from a remote one Emacs asks the file handler, which connects, which starts ssh.
 
 ## Debug-first
 

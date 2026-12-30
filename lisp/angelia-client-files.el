@@ -5,12 +5,10 @@
 ;; URL syntax.  HOST is whatever you'd pass to `ssh' (~/.ssh/config aliases,
 ;; user@host, custom ports all work because we never parse it).
 ;;
-;; Implements the eight file operations called out in the project plan
-;; (insert-file-contents, write-region, file-exists-p, file-attributes,
-;; file-directory-p, directory-files, make-directory, delete-file).  Every
-;; other file operation falls through to the default handler chain so we
-;; don't crash dired / autosave / etc., even though those ops are mostly
-;; no-ops for remote paths today.
+;; Reading and writing go through a local temporary file and Emacs's own
+;; `insert-file-contents' / `write-region', so encodings, line endings and
+;; format conversions behave as they do for local files.  File operations not
+;; listed in the dispatcher fall through to the default handler chain.
 
 (require 'cl-lib)
 (require 'subr-x)
@@ -86,8 +84,14 @@ ours -- resolves it."
 ;; ---------------------------------------------------------------------------
 ;; Operation dispatchers.
 
-(defconst angelia-client-files--write-chunk-size (* 64 1024)
-  "Bytes per chunk for chunked writes via `file/write-chunk'.")
+(defconst angelia-client-files--write-chunk-size 45000
+  "Bytes per chunk for chunked writes via `file/write-chunk'.
+Base64-encoded, a chunk must fit the 64 KB a pipe holds: Emacs sleeps 20 ms
+whenever it finds the pipe to ssh full.")
+
+(defconst angelia-client-files--write-window 8
+  "Number of chunks sent ahead before waiting for the server to confirm one.
+Without this an upload moves one chunk per network round trip.")
 
 (defconst angelia-client-files--io-timeout 120
   "Seconds before a streamed read/write gives up and signals an error.")
@@ -112,29 +116,35 @@ whose handler arg is the descriptor, not a path.")
 ;; file/attributes RPC) makes the native `verify-visited-file-modtime' compare
 ;; correctly, so an external edit is caught instead of silently clobbered.
 
-(defun angelia-client-files--record-visited-modtime (host remote)
-  "Record REMOTE's real mtime on HOST as this buffer's visited modtime.
-Falls back to `current-time' if the attributes can't be fetched, so the buffer
-is never left with the always-stale 0 sentinel."
-  (let ((attrs (angelia-client-files--file-attributes host remote)))
-    (set-visited-file-modtime (or (and attrs (nth 5 attrs)) (current-time)))))
+(defun angelia-client-files--set-modtime (mtime)
+  "Record MTIME as the visited modtime; nil means the file does not exist."
+  (set-visited-file-modtime (or mtime -1)))
+
+(defun angelia-client-files--content-mtime (host remote)
+  "Ask for the mtime of REMOTE on HOST, following symlinks; nil if missing."
+  (let ((ns (plist-get (angelia-client-files--stat host remote 'fresh)
+                       :content_mtime_ns)))
+    (and ns (cons ns 1000000000))))
 
 (defun angelia-client-files--verify-visited-modtime (buffer)
   "Belt-and-suspenders `verify-visited-file-modtime' for Angelia buffers.
 The native primitive already works once we record an explicit modtime, but for
 any code path that does route this op through the handler, compare the recorded
 visited modtime against the file's current remote mtime: t when they match (or
-nothing is recorded), nil when the remote file changed or vanished."
+nothing is recorded), nil when the remote file changed, appeared or vanished.
+Always asks the server; a cached answer could hide somebody else's edit."
   (with-current-buffer (or (and (bufferp buffer) buffer) (current-buffer))
     (let ((stored (visited-file-modtime))
           (parsed (and (stringp buffer-file-name)
                        (angelia-client-files--parse buffer-file-name))))
       (cond
-       ((or (null parsed) (not (consp stored)) (time-equal-p stored 0)) t)
-       (t (let ((attrs (angelia-client-files--file-attributes
-                        (car parsed) (cdr parsed))))
-            (cond ((null attrs) nil)            ; file vanished -> changed
-                  (t (time-equal-p stored (nth 5 attrs))))))))))
+       ((or (null parsed) (eq stored 0)) t)
+       ((eq stored -1)                  ; did not exist when visited
+        (null (angelia-client-files--content-mtime (car parsed) (cdr parsed))))
+       (t (let ((now (angelia-client-files--content-mtime
+                      (car parsed) (cdr parsed))))
+            ;; A vanished file counts as changed.
+            (and now (time-equal-p stored now))))))))
 
 (defun angelia-client-files--watch-flag-strings (flags)
   "Map Emacs file-notify FLAGS to the wire strings `file/watch' expects."
@@ -156,6 +166,7 @@ DESC is stable, so the same closure works across reconnects.  Events feed
             host 'file/watch p
             (lambda (kind params)
               (when (equal kind "fsevent")
+                (angelia-client--note-change)
                 (file-notify-callback
                  (list desc
                        (intern (or (plist-get params :action) "changed"))
@@ -238,7 +249,8 @@ Added to `angelia-client-after-connect-functions'; a no-op on the first connect.
   "Search the REMOTE directory on HOST for REGEXP; block until done.
 Returns a list of (FILE LINE COL TEXT), FILE an Angelia URL.  MAX caps the
 result count (default `angelia-client-files-search-max')."
-  (let ((matches '())
+  (let ((conn (angelia-client-connection host))
+        (matches '())
         (ended nil)
         (cap (or max angelia-client-files-search-max)))
     (angelia-client-open-session
@@ -252,9 +264,9 @@ result count (default `angelia-client-files-search-max')."
                      (plist-get params :text))
                matches)))
      :on-end (lambda (_p) (setq ended t)))
-    (with-timeout (angelia-client-files--io-timeout
-                   (error "file/search timed out for %s" remote))
-      (while (not ended) (accept-process-output nil 0.05)))
+    (angelia-client--await-session
+     conn (lambda () ended) angelia-client-files--io-timeout
+     (format "file/search %s" remote))
     (nreverse matches)))
 
 (defun angelia-grep (dir regexp &optional max)
@@ -311,17 +323,62 @@ defaults to `default-directory' when it is already an Angelia path."
 
 (defcustom angelia-client-files-enable-locks nil
   "When non-nil, take real remote edit locks on Angelia buffers.
-Off by default: Angelia buffers keep `create-lockfiles' nil (no lock files),
-preserving today's behaviour.  Enabling it makes editing a remote buffer create
-an Emacs-style `.#NAME' lock on the remote host, so a second client detects the
-in-progress edit via `file-locked-p'.  `lock-file' / `unlock-file' /
-`file-locked-p' work regardless of this flag; it only controls auto-locking."
+Off by default, because Emacs then asks for a lock on the first edit after
+every save, and each one is a blocking round trip.  Enabling it makes editing a
+remote buffer create an Emacs-style `.#NAME' lock on the remote host, so a
+second client detects the in-progress edit.  While it is nil, `lock-file' and
+`unlock-file' do nothing on Angelia files; `file-locked-p' always works."
   :type 'boolean
   :group 'angelia)
 
 (defun angelia-client-files--lock-owner ()
   "Return this Emacs's lock-owner string, Emacs's `user@host.pid' convention."
   (format "%s@%s.%d" (user-login-name) (system-name) (emacs-pid)))
+
+(defvar angelia-client-files--held-locks (make-hash-table :test #'equal)
+  "Locks this Emacs holds: (HOST . REMOTE) -> t.")
+
+(defun angelia-client-files--lock (host remote filename)
+  "Implement `lock-file' for REMOTE on HOST; FILENAME is the Angelia URL.
+Does nothing unless `angelia-client-files-enable-locks' is on.  Asks before
+taking over somebody else's lock, like Emacs does for local files."
+  (when (and angelia-client-files-enable-locks create-lockfiles
+             (not (gethash (cons host remote) angelia-client-files--held-locks)))
+    (let ((owner (angelia-client-files--locked-p host remote)))
+      (when (or (not (stringp owner))
+                (ask-user-about-lock filename owner))
+        (angelia-client-call host 'file/lock
+                             (angelia-client-files--params
+                              "path" remote
+                              "owner" (angelia-client-files--lock-owner)))
+        (puthash (cons host remote) t angelia-client-files--held-locks))))
+  nil)
+
+(defun angelia-client-files--unlock (host remote)
+  "Implement `unlock-file' for REMOTE on HOST; only asks about locks we hold."
+  (when (and (gethash (cons host remote) angelia-client-files--held-locks)
+             (not angelia-client--exiting))
+    (angelia-client-call host 'file/unlock
+                         (angelia-client-files--params
+                          "path" remote
+                          "owner" (angelia-client-files--lock-owner)))
+    (remhash (cons host remote) angelia-client-files--held-locks))
+  nil)
+
+(defun angelia-client-files--release-locks ()
+  "Release every lock we hold on a host that is still connected."
+  (dolist (key (hash-table-keys angelia-client-files--held-locks))
+    (when-let ((conn (angelia-client--existing-live-connection (car key))))
+      (ignore-errors
+        (angelia-client--request
+         conn 'file/unlock
+         (angelia-client-files--params
+          "path" (cdr key) "owner" (angelia-client-files--lock-owner))
+         2))
+      (remhash key angelia-client-files--held-locks))))
+
+(add-hook 'angelia-client-before-exit-functions
+          #'angelia-client-files--release-locks)
 
 (defun angelia-client-files--file-newer-than (host remote other)
   "Implement `file-newer-than-file-p': is REMOTE on HOST newer than OTHER?
@@ -353,175 +410,343 @@ is older or absent; nil when REMOTE is absent."
           ((equal owner (angelia-client-files--lock-owner)) t)
           (t owner))))
 
-(defun angelia-client-files--insert-file-contents (host remote args)
-  "Read REMOTE on HOST via chunked `file/read' and insert the bytes here.
-ARGS is the full argument list to `insert-file-contents'.  Chunks arrive
-as `session/event' notifications; we accumulate them under a registered
-callback then insert the joined bytes (decoded as UTF-8) at point."
-  (let* ((filename (nth 0 args))
-         (visit    (nth 1 args))
-         (beg      (nth 2 args))
-         (end      (nth 3 args))
-         (replace  (nth 4 args))
-         (chunks   '())
-         (ended    nil)
-         (failed   nil))
-    (angelia-client-open-session
-     host 'file/read
-     (angelia-client-files--params "path" remote)
-     (lambda (kind params)
-       (pcase kind
-         ("chunk"
-          (push (base64-decode-string (plist-get params :data)) chunks))
-         ("error"
-          (setq failed (or (plist-get params :message) "remote read error")))))
-     :on-end (lambda (_p) (setq ended t)))
-    (with-timeout (angelia-client-files--io-timeout
-                   (error "file/read timed out for %s" remote))
-      (while (not ended)
-        (accept-process-output nil 0.05)))
+(defmacro angelia-client-files--with-local-io (&rest body)
+  "Run BODY, which reads or writes one of our local temporary files.
+No file handler may act on it a second time, and it needs no lock file."
+  (declare (indent 0) (debug (body)))
+  `(let ((file-name-handler-alist nil)
+         (create-lockfiles nil)
+         (default-directory temporary-file-directory))
+     ,@body))
+
+(defun angelia-client-files--fetch (host remote local &optional limit)
+  "Copy REMOTE on HOST into the local file LOCAL; return REMOTE's attributes.
+LIMIT, when non-nil, stops after that many bytes."
+  (let* ((conn (angelia-client-connection host))
+         (params (angelia-client-files--params "path" remote))
+         chunks ended failed attrs)
+    (when limit (puthash "limit" limit params))
+    (let* ((result (angelia-client-call host 'file/read params))
+           (session (plist-get result :session)))
+      (setq attrs (angelia-client-files--attrs-from-wire (plist-get result :attrs))
+            ;; The call may have reconnected.
+            conn (angelia-client-connection host))
+      (angelia-client-register-session
+       conn session
+       (lambda (kind p)
+         (pcase kind
+           ("chunk" (push (base64-decode-string (plist-get p :data)) chunks))
+           ("error" (setq failed (or (plist-get p :message) "remote read error")))))
+       (lambda (_p) (setq ended t)))
+      (angelia-client--await-session
+       conn (lambda () ended) angelia-client-files--io-timeout
+       (format "file/read %s" remote)
+       (lambda () (angelia-client-close-session host session))))
     (when failed (error "file/read: %s" failed))
-    (let* ((all (apply #'concat (nreverse chunks)))
-           (selected (cond ((and beg end) (substring all beg end))
-                           (beg           (substring all beg))
-                           (end           (substring all 0 end))
-                           (t             all))))
-      (when replace
-        (delete-region (point-min) (point-max)))
-      ;; Buffer is multibyte by default; binary content still survives the
-      ;; base64 transport but the in-buffer view may be munged.
-      (let ((decoded (decode-coding-string selected 'utf-8 t)))
-        (insert decoded)
-        ;; The contract returns CHARACTERS inserted, not bytes.
-        (setq selected decoded))
-      (when visit
-        (setq buffer-file-name filename)
-        (set-buffer-modified-p nil)
-        ;; Record the remote file's mtime as the buffer's last-visited modtime.
-        ;; With no arg, `set-visited-file-modtime' looks up `file-attributes'
-        ;; on the visited path -- which routes through our handler -- so the
-        ;; Record the *real* remote mtime (not the no-arg 0 sentinel) so a
-        ;; later external edit makes `verify-visited-file-modtime' return nil
-        ;; and the user is warned instead of silently clobbering the change.
-        (angelia-client-files--record-visited-modtime host remote)
-        ;; Disable on-save backups + autosave for this buffer: each operates on
-        ;; the local fs path, which doesn't exist, so `save-buffer' would fail
-        ;; with `file-missing'.  Lock files, by contrast, now have working
-        ;; remote handlers, so honour `angelia-client-files-enable-locks'
-        ;; (default nil keeps today's no-lock behaviour).
-        (setq-local backup-inhibited t)
-        (setq-local create-lockfiles angelia-client-files-enable-locks)
-        (auto-save-mode -1))
-      (list filename (length selected)))))
+    (angelia-client-files--with-local-io
+      (let ((coding-system-for-write 'no-conversion)
+            (write-region-annotate-functions nil)
+            (write-region-post-annotation-function nil))
+        (write-region (apply #'concat (nreverse chunks)) nil local nil 'silent)))
+    attrs))
+
+(defun angelia-client-files--coding-alist (filename local)
+  "Return `file-coding-system-alist' with LOCAL treated as if named FILENAME."
+  (append (cl-loop for (regexp . coding) in file-coding-system-alist
+                   when (string-match-p regexp filename)
+                   collect (cons (concat "\\`" (regexp-quote local) "\\'") coding))
+          file-coding-system-alist))
+
+(defmacro angelia-client-files--with-temp-file (var filename &rest body)
+  "Bind VAR to a local temporary file with FILENAME's extension; run BODY.
+The extension keeps rules that go by name, such as `auto-coding-alist', working."
+  (declare (indent 2) (debug (symbolp form body)))
+  `(let ((,var (make-temp-file
+                (expand-file-name "angelia-" temporary-file-directory) nil
+                (let ((ext (file-name-extension ,filename t)))
+                  (and ext (not (string-match-p "/" ext)) ext)))))
+     (unwind-protect (progn ,@body)
+       (angelia-client-files--with-local-io
+         (ignore-errors (delete-file ,var))))))
+
+(defun angelia-client-files--insert-file-contents (host remote args)
+  "Implement `insert-file-contents' for REMOTE on HOST.
+ARGS is the full argument list.  The bytes are fetched into a local file which
+Emacs itself then inserts, so decoding, REPLACE and markers behave as usual."
+  (pcase-let ((`(,filename ,visit ,beg ,end ,replace) args))
+    (barf-if-buffer-read-only)
+    (condition-case err
+        (angelia-client-files--with-temp-file local filename
+          (let* ((attrs (angelia-client-files--fetch host remote local end))
+                 (result
+                  (let ((file-coding-system-alist
+                         (angelia-client-files--coding-alist filename local)))
+                    (angelia-client-files--with-local-io
+                      (insert-file-contents local visit beg end replace)))))
+            (when visit (angelia-client-files--mark-visited filename attrs))
+            (list filename (cadr result))))
+      (jsonrpc-error
+       ;; Visiting a file that does not exist yet: the buffer visits it all the
+       ;; same, and `find-file' turns the error into "(New file)".
+       (when (and visit (eq 'file-missing (angelia-client-files--error-kind err)))
+         (angelia-client-files--mark-visited filename nil))
+       (signal (car err) (cdr err))))))
+
+(defun angelia-client-files--mark-visited (filename attrs)
+  "Make the current buffer visit FILENAME, whose attributes are ATTRS or nil."
+  (setq buffer-file-name filename)
+  (set-buffer-modified-p nil)
+  (angelia-client-files--set-modtime (nth 5 attrs))
+  ;; Backups and auto-saves would each be a blocking upload.
+  (setq-local backup-inhibited t)
+  (setq-local create-lockfiles angelia-client-files-enable-locks)
+  (auto-save-mode -1))
+
+(defun angelia-client-files--file-local-copy (host remote filename)
+  "Implement `file-local-copy' for REMOTE on HOST, visited as FILENAME.
+`jka-compr' and `epa-file' read compressed and encrypted files through this."
+  (let ((local (make-temp-file
+                (expand-file-name "angelia-" temporary-file-directory) nil
+                (file-name-extension filename t)))
+        ok)
+    (unwind-protect
+        (progn (angelia-client-files--fetch host remote local)
+               (setq ok t)
+               local)
+      (unless ok (ignore-errors (delete-file local))))))
+
+(defun angelia-client-files--send-chunks (host session bytes)
+  "Send BYTES to the open write SESSION on HOST and wait until all arrived.
+The server handles requests in the order they were sent, so chunks append in
+order even though several are on the way at once."
+  (let* ((conn (angelia-client-connection host))
+         (proc (angelia-client--conn-process conn))
+         (total (length bytes))
+         (offset 0) (pending 0) failure)
+    (while (and (not failure) (or (< offset total) (> pending 0)))
+      (if (and (< offset total) (< pending angelia-client-files--write-window))
+          (let ((next (min total (+ offset angelia-client-files--write-chunk-size))))
+            (cl-incf pending)
+            (jsonrpc-async-request
+             (angelia-client--conn-jsonrpc conn) 'file/write-chunk
+             (angelia-client-files--params
+              "session" session
+              "data" (base64-encode-string (substring bytes offset next) t))
+             :timeout nil
+             :success-fn (lambda (_) (cl-decf pending))
+             :error-fn (lambda (err) (setq failure (plist-get err :message))))
+            (setq offset next))
+        (let ((before pending))
+          (angelia-client--await-session
+           conn (lambda () (or failure (< pending before)))
+           angelia-client-files--io-timeout "file/write-chunk"))))
+    (when failure
+      (signal (if (process-live-p proc) 'jsonrpc-error 'angelia-client-connection-lost)
+              (list (format "file/write-chunk failed: %s" failure))))))
+
+(defun angelia-client-files--upload (host remote bytes append)
+  "Write the unibyte string BYTES to REMOTE on HOST; return the new attributes.
+APPEND adds them to the end instead.  Small contents take one request, larger
+ones the `file/write-open' -> `file/write-chunk' -> `file/write-finish' flow."
+  (let ((chunk-size angelia-client-files--write-chunk-size)
+        (params (angelia-client-files--params "path" remote)))
+    (when append (puthash "append" t params))
+    (angelia-client-files--attrs-from-wire
+     (plist-get
+      (if (<= (length bytes) chunk-size)
+          (progn
+            (puthash "data" (base64-encode-string bytes t) params)
+            (angelia-client-call host 'file/write params
+                                 angelia-client-files--io-timeout))
+        (puthash "size" (length bytes) params)
+        (let ((session (angelia-client-open-session
+                        host 'file/write-open params #'ignore
+                        :timeout angelia-client-files--io-timeout))
+              done)
+          (unwind-protect
+              (progn
+                (angelia-client-files--send-chunks host session bytes)
+                (prog1 (angelia-client-call
+                        host 'file/write-finish
+                        (angelia-client-files--params "session" session)
+                        angelia-client-files--io-timeout)
+                  (setq done t)))
+            ;; Also on C-g, so the server drops its half-written temp file.
+            (unless done (angelia-client-close-session host session)))))
+      :attrs))))
 
 (defun angelia-client-files--write-region (host remote args)
-  "Stream the START..END region of the current buffer to REMOTE on HOST.
-ARGS is the full argument list to `write-region'.  Uses the three-phase
-`file/write-open' -> `file/write-chunk' (repeated) -> `file/write-finish'
-flow.  On any error mid-stream, sends `session/close' so the server drops
-its in-progress tmp file."
-  (let* ((start (nth 0 args))
-         (end   (nth 1 args))
-         (filename (nth 2 args))
-         (append (nth 3 args))
-         (visit (nth 4 args))
-         (mustbenew (nth 6 args))
-         (bytes (cond
-                 ((stringp start) start)
-                 ;; `write-region' allows START=END=nil to mean "entire
-                 ;; accessible buffer", which is what `save-buffer' passes.
-                 ((and (null start) (null end))
-                  (buffer-substring-no-properties (point-min) (point-max)))
-                 (t (buffer-substring-no-properties start end))))
-         (encoded (encode-coding-string bytes 'utf-8 t))
-         (total (length encoded))
-         (chunk-size angelia-client-files--write-chunk-size))
-    (when append
-      (error "angelia: write-region :append is not implemented"))
-    ;; MUSTBENEW: `excl' must signal; any other non-nil asks the user, like
-    ;; the local primitive.  Probe-then-write is not atomic (the remote
-    ;; rename can still race another writer), but it honours the contract
-    ;; instead of silently clobbering.
+  "Implement `write-region' for REMOTE on HOST.
+ARGS is the full argument list.  Emacs itself writes a local file first, which
+applies the buffer's encoding, line endings and format; its bytes are uploaded."
+  (pcase-let ((`(,start ,end ,filename ,append ,visit ,_lockname ,mustbenew) args))
+    (when (and append (not (eq append t)) (numberp append))
+      (error "angelia: write-region at an offset is not implemented"))
+    ;; Probe-then-write is not atomic, but it honours the contract instead of
+    ;; silently clobbering.
     (when (and mustbenew
-               (angelia-client-files--rpc-bool host 'file/exists remote))
-      (if (or (eq mustbenew 'excl)
-              (not (y-or-n-p (format "File %s exists; overwrite? " filename))))
-          (signal 'file-already-exists (list "File already exists" filename))))
-    ;; Open via `angelia-client-open-session' so the local session row is
-    ;; registered (with no-op callbacks) before any events arrive.  The
-    ;; server emits a `kind: "end"' notification from `--end-session' inside
-    ;; `file/write-finish'; our no-op `on-end' simply unregisters the row.
-    (let ((session (angelia-client-open-session
-                    host 'file/write-open
-                    (angelia-client-files--params
-                     "path" remote
-                     "size" total)
-                    (lambda (_kind _params) nil)
-                    :on-end (lambda (_p) nil)
-                    :timeout angelia-client-files--io-timeout)))
-      (condition-case err
-          (progn
-            (let ((offset 0))
-              (while (< offset total)
-                (let* ((chunk-end (min total (+ offset chunk-size)))
-                       (chunk (substring encoded offset chunk-end))
-                       (p (make-hash-table :test #'equal)))
-                  (puthash "session" session p)
-                  (puthash "data" (base64-encode-string chunk t) p)
-                  (angelia-client-call host 'file/write-chunk p
-                                       angelia-client-files--io-timeout)
-                  (setq offset chunk-end))))
-            (let ((p (make-hash-table :test #'equal)))
-              (puthash "session" session p)
-              (angelia-client-call host 'file/write-finish p
-                                   angelia-client-files--io-timeout)))
-        (error
-         (angelia-client-close-session host session)
-         (signal (car err) (cdr err)))))
-    (when (or (eq visit t) (stringp visit))
-      (setq buffer-file-name (if (stringp visit) visit filename))
-      (set-buffer-modified-p nil)
-      ;; Record the just-written file's real mtime so the next
-      ;; `verify-visited-file-modtime' does not mistake our own save for an
-      ;; external edit (a no-arg `set-visited-file-modtime' would record 0).
-      (angelia-client-files--record-visited-modtime host remote))
-    (unless (or (null visit) (eq visit t) (stringp visit))
-      (message "Wrote %s" filename))
-    nil))
+               (angelia-client-files--stat-p host remote :exists 'fresh)
+               (or (eq mustbenew 'excl)
+                   (not (y-or-n-p (format "File %s exists; overwrite? " filename)))))
+      (signal 'file-already-exists (list "File already exists" filename)))
+    (let ((attrs
+           (angelia-client-files--with-temp-file local filename
+             (let ((file-coding-system-alist
+                    (angelia-client-files--coding-alist filename local)))
+               (angelia-client-files--with-local-io
+                 (write-region start end local nil 'silent)))
+             (angelia-client-files--upload
+              host remote
+              (with-temp-buffer
+                (set-buffer-multibyte nil)
+                (angelia-client-files--with-local-io
+                  (insert-file-contents-literally local))
+                (buffer-string))
+              append))))
+      (when (or (eq visit t) (stringp visit))
+        (setq buffer-file-name (if (stringp visit) visit filename))
+        (set-buffer-modified-p nil)
+        (angelia-client-files--set-modtime (nth 5 attrs)))
+      (when (and (or (null visit) (eq visit t) (stringp visit))
+                 (not noninteractive))
+        (message "Wrote %s" (if (stringp visit) visit filename)))
+      nil)))
 
-(defun angelia-client-files--rpc-bool (host method remote)
-  "RPC METHOD with `path' = REMOTE on HOST.  Return t/nil based on response.
-Falls back to nil if the RPC signals an error (mirrors `file-exists-p' and
-friends, which simply return nil for unreadable paths rather than erroring)."
-  (condition-case _err
-      (eq (angelia-client-call host method
-                               (angelia-client-files--params "path" remote))
-          t)
-    (jsonrpc-error nil)
-    (error nil)))
+(defun angelia-client-files--error-kind (err)
+  "Return the error symbol the server reported in ERR, a caught `jsonrpc-error'."
+  (let ((kind (plist-get (alist-get 'jsonrpc-error-data (cdr err)) :kind)))
+    (and (stringp kind) (intern kind))))
 
-(defun angelia-client-files--file-attributes (host remote)
-  "Return a list shaped like `file-attributes' returns, or nil if absent."
-  (condition-case _err
-      (let* ((resp (angelia-client-call
-                    host 'file/attributes
-                    (angelia-client-files--params "path" remote)))
-             (type (plist-get resp :type))
-             (size (plist-get resp :size))
-             (mode (plist-get resp :mode))
-             (mtime-str (plist-get resp :mtime))
-             (type-val (cond ((equal type "directory") t)
-                             ((equal type "symlink")
-                              ;; symlink target not currently exposed.
-                              "")
-                             (t nil)))
-             (mtime (if mtime-str
-                        (ignore-errors (date-to-time mtime-str))
-                      '(0 0 0 0))))
-        ;; (TYPE NLINK UID GID ATIME MTIME CTIME SIZE MODES UNUSED INO DEV)
-        (list type-val 1 0 0 mtime mtime mtime size mode nil 0 0))
-    (jsonrpc-error nil)
-    (error nil)))
+;; ---------------------------------------------------------------------------
+;; File status.  One `file/stat' answers every existence, type and permission
+;; question about a path.  Packages ask many of them in a row about the same
+;; few paths, so answers are kept for a moment.
+
+(defcustom angelia-client-files-cache-seconds 3
+  "Seconds for which an answer about a remote file's status is reused.
+Anything this Emacs changes on a remote host, and every change a file watch
+reports, discards the answers at once.  Checks that protect your data, such as
+whether a file changed on disk before a save, always ask the server.  0 disables."
+  :type 'number
+  :group 'angelia)
+
+(defvar angelia-client-files--stat-cache (make-hash-table :test #'equal)
+  "Map (HOST . REMOTE) to (GENERATION TIME . STAT).")
+
+(defun angelia-client-files--stat (host remote &optional fresh)
+  "Return the `file/stat' plist for REMOTE on HOST.
+FRESH bypasses the cache.  Signals when the server cannot be reached: \"no
+answer\" must never look like \"no such file\"."
+  (let* ((key (cons host remote))
+         (hit (gethash key angelia-client-files--stat-cache)))
+    (if (and hit (not fresh)
+             (eql (car hit) angelia-client--generation)
+             (< (- (float-time) (cadr hit)) angelia-client-files-cache-seconds))
+        (cddr hit)
+      (let ((stat (angelia-client-call
+                   host 'file/stat (angelia-client-files--params "path" remote))))
+        (when (> (hash-table-count angelia-client-files--stat-cache) 5000)
+          (clrhash angelia-client-files--stat-cache))
+        (puthash key (cons angelia-client--generation (cons (float-time) stat))
+                 angelia-client-files--stat-cache)
+        stat))))
+
+(defun angelia-client-files--stat-p (host remote key &optional fresh)
+  "Return t when KEY (e.g. `:exists') is true in the status of REMOTE on HOST."
+  (eq t (plist-get (angelia-client-files--stat host remote fresh) key)))
+
+(defun angelia-client-files--attrs-from-wire (a &optional id-format)
+  "Convert the attribute plist A from the server to `file-attributes' form.
+ID-FORMAT is as for `file-attributes'."
+  (when (and a (not (eq a :null)))
+    (let ((mtime (cons (plist-get a :mtime_ns) 1000000000))
+          (strings (eq id-format 'string)))
+      (list (pcase (plist-get a :type)
+              ("directory" t)
+              ("symlink" (or (plist-get a :target) "")))
+            (or (plist-get a :nlink) 1)
+            (or (and (not strings) (plist-get a :uid_number)) (plist-get a :uid) 0)
+            (or (and (not strings) (plist-get a :gid_number)) (plist-get a :gid) 0)
+            mtime mtime
+            (cons (plist-get a :ctime_ns) 1000000000)
+            (plist-get a :size) (plist-get a :mode) nil 0 0))))
+
+(defun angelia-client-files--file-attributes (host remote &optional fresh id-format)
+  "Return REMOTE's attributes on HOST like `file-attributes', or nil if absent.
+FRESH bypasses the cache; ID-FORMAT is as for `file-attributes'."
+  (angelia-client-files--attrs-from-wire
+   (plist-get (angelia-client-files--stat host remote fresh) :attrs)
+   id-format))
+
+;; ---------------------------------------------------------------------------
+;; Remote PATH.  `executable-find' tries every PATH directory for every program
+;; it looks for, and lsp-mode looks for all the servers it knows.
+
+(defvar angelia-client-files--path-indexes (make-hash-table :test #'equal)
+  "Map HOST to (TIME PATH-LIST . DIRS), DIRS mapping directory to a name set.")
+
+(defconst angelia-client-files--path-index-seconds 30
+  "Seconds before the index of the remote PATH is fetched again.")
+
+(defun angelia-client-files--path-index (host)
+  "Return (PATH-LIST . DIRS) for HOST, fetching it when missing or old."
+  (let ((entry (gethash host angelia-client-files--path-indexes)))
+    (unless (and entry (< (- (float-time) (car entry))
+                          angelia-client-files--path-index-seconds))
+      (let* ((resp (angelia-client-call host 'server/path-index))
+             (dirs (make-hash-table :test #'equal)))
+        (cl-loop for (dir names) on (plist-get resp :dirs) by #'cddr
+                 do (let ((set (make-hash-table :test #'equal)))
+                      (mapc (lambda (n) (puthash n t set)) names)
+                      (puthash (substring (symbol-name dir) 1) set dirs)))
+        (setq entry (cons (float-time)
+                          (cons (append (plist-get resp :path) nil) dirs)))
+        (puthash host entry angelia-client-files--path-indexes)))
+    (cdr entry)))
+
+(defun angelia-client-files--executable-p (host remote)
+  "Implement `file-executable-p' for REMOTE on HOST.
+Files directly in a PATH directory are answered from the index once there is
+one; `exec-path', which every search starts with, fetches it."
+  (let* ((entry (gethash host angelia-client-files--path-indexes))
+         (slash (string-match "/[^/]*\\'" remote))
+         (names (and entry slash
+                     (< (- (float-time) (car entry))
+                        angelia-client-files--path-index-seconds)
+                     (gethash (substring remote 0 slash) (cddr entry)))))
+    (if (and names (< (1+ slash) (length remote)))
+        (gethash (substring remote (1+ slash)) names)
+      (angelia-client-files--stat-p host remote :executable))))
+
+(defun angelia-client-files--forget-host (host)
+  "Drop what was indexed about HOST; run after every (re)connect."
+  (remhash host angelia-client-files--path-indexes))
+
+(add-hook 'angelia-client-after-connect-functions
+          #'angelia-client-files--forget-host)
+
+(defun angelia-client-files--make-process (host remote-dir args)
+  "Implement `make-process' for REMOTE-DIR on HOST; ARGS is its keyword plist.
+Runs the command over a separate ssh, so the caller gets a real process whose
+status, input and signals work.  This is what lsp-mode's own clients use."
+  (let* ((quote-arg (lambda (s)
+                      (replace-regexp-in-string
+                       "\\\\?'" "\"$(printf \"\\\\047\")\""
+                       (shell-quote-argument s) t t)))
+         (dir (if (string-match "\\`\\(~[^/]*\\)\\(.*\\)" remote-dir)
+                  (concat (match-string 1 remote-dir)
+                          (funcall quote-arg (match-string 2 remote-dir)))
+                (funcall quote-arg remote-dir)))
+         (command (mapconcat quote-arg (plist-get args :command) " "))
+         (default-directory temporary-file-directory)
+         (args (copy-sequence args)))
+    (setq args (plist-put args :command
+                          (list angelia-client-ssh-program host
+                                (angelia-client--login-wrap-any
+                                 host (format "cd %s && exec %s" dir command)))))
+    (setq args (plist-put args :connection-type 'pipe))
+    (setq args (plist-put args :file-handler nil))
+    (apply #'make-process args)))
 
 (defun angelia-client-files--take (list count)
   "Return the first COUNT elements of LIST, or LIST when COUNT is not a count.
@@ -630,20 +855,9 @@ ARGS is (DIRECTORY &optional FULL MATCH NOSORT ID-FORMAT COUNT)."
                   directory (concat directory "/"))))
     (mapcar
      (lambda (e)
-       (let* ((name (plist-get e :name))
-              (type (plist-get e :type))
-              (size (plist-get e :size))
-              (mode (plist-get e :mode))
-              (mtime-str (plist-get e :mtime))
-              (mtime (if mtime-str
-                         (ignore-errors (date-to-time mtime-str))
-                       '(0 0 0 0)))
-              (type-val (cond ((equal type "directory") t)
-                              ((equal type "symlink") "")
-                              (t nil)))
-              (path (if full (concat dir name) name)))
-         (cons path
-               (list type-val 1 0 0 mtime mtime mtime size mode nil 0 0))))
+       (let ((name (plist-get e :name)))
+         (cons (if full (concat dir name) name)
+               (angelia-client-files--attrs-from-wire e (nth 4 args)))))
      sorted)))
 
 (defun angelia-client-files--completions (host remote file)
@@ -810,12 +1024,27 @@ ARGS is (NAME BUFFER PROGRAM &rest CMDARGS).  Returns a process object."
 Auto-connect on first file-handler use is what makes `C-x C-f
 /@angelia:HOST:/path' feel transparent: the user doesn't need to do
 `M-x angelia-client-connect' separately."
-  (unless (gethash host angelia-client--connections)
+  (unless (angelia-client--existing-live-connection host)
     (angelia-client--log "file-handler auto-connect to %s" host)
     (angelia-client-connect host)))
 
 (defun angelia-client-files--handler (operation &rest args)
   "Dispatch OPERATION on ARGS for Angelia (`/@angelia:HOST:/...') paths.
+Errors the server reports about a file become the ordinary Emacs file errors,
+which callers such as `find-file' know how to handle."
+  (condition-case err
+      (apply #'angelia-client-files--dispatch operation args)
+    (jsonrpc-error
+     (let ((kind (angelia-client-files--error-kind err)))
+       (if (memq kind '(file-missing permission-denied file-already-exists
+                        file-error))
+           (signal kind
+                   (list (or (alist-get 'jsonrpc-error-message (cdr err)) "")
+                         (or (cl-find-if #'stringp args) "")))
+         (signal (car err) (cdr err)))))))
+
+(defun angelia-client-files--dispatch (operation &rest args)
+  "Perform OPERATION on ARGS for `angelia-client-files--handler'.
 Unrecognized operations fall through to the default handler chain."
   ;; A handful of operations are called by Emacs C code with a buffer (or
   ;; another non-string argument) instead of the file path -- they reach us
@@ -852,6 +1081,7 @@ Unrecognized operations fall through to the default handler chain."
          ;; (no path component) would send a nil `path' to the server.
          (dd-op (memq operation
                       '(process-file start-file-process shell-command
+                        make-process exec-path
                         temporary-file-directory
                         unhandled-file-name-directory
                         make-nearby-temp-file file-remote-p)))
@@ -872,6 +1102,7 @@ Unrecognized operations fall through to the default handler chain."
       (angelia-client-files--default operation args))
      ((and (not (memq operation
                       '(process-file start-file-process shell-command
+                        make-process exec-path
                         temporary-file-directory
                         unhandled-file-name-directory
                         make-nearby-temp-file file-remote-p
@@ -881,7 +1112,17 @@ Unrecognized operations fall through to the default handler chain."
       ;; remote component -- nothing useful to send.  Treat like
       ;; \"directory above the root\" and delegate.
       (angelia-client-files--default operation args))
-     ((progn (angelia-client-files--ensure-connection host) nil)
+     ((progn
+        ;; Questions about the name alone must not open a connection: Emacs
+        ;; asks them while it starts ssh, and packages ask them all the time.
+        (unless (memq operation '(expand-file-name file-remote-p file-truename
+                                  file-equal-p unhandled-file-name-directory
+                                  temporary-file-directory
+                                  ;; Editing must not wait for a connection.
+                                  lock-file unlock-file
+                                  make-process))
+          (angelia-client-files--ensure-connection host))
+        nil)
       ;; Unreachable; the form above is only here to gate every branch below
       ;; on the connection being live.
       nil)
@@ -889,26 +1130,29 @@ Unrecognized operations fall through to the default handler chain."
       (angelia-client-files--insert-file-contents host remote args))
      ((eq operation 'write-region)
       (angelia-client-files--write-region host remote args))
+     ((eq operation 'file-local-copy)
+      (angelia-client-files--file-local-copy host remote first-path))
      ((eq operation 'file-exists-p)
-      (angelia-client-files--rpc-bool host 'file/exists remote))
+      (angelia-client-files--stat-p host remote :exists))
      ((eq operation 'file-directory-p)
-      (angelia-client-files--rpc-bool host 'file/directory-p remote))
+      (angelia-client-files--stat-p host remote :directory))
+     ((eq operation 'file-accessible-directory-p)
+      (angelia-client-files--stat-p host remote :accessible_directory))
      ((eq operation 'file-readable-p)
-      (angelia-client-files--rpc-bool host 'file/exists remote))
+      (angelia-client-files--stat-p host remote :readable))
      ((eq operation 'file-writable-p)
-      (angelia-client-files--rpc-bool host 'file/writable-p remote))
+      (angelia-client-files--stat-p host remote :writable))
      ((eq operation 'file-executable-p)
-      (angelia-client-files--rpc-bool host 'file/executable-p remote))
-     ((eq operation 'file-symlink-p)
-      (let ((resp (condition-case nil
-                      (angelia-client-call
-                       host 'file/symlink-target
-                       (angelia-client-files--params "path" remote))
-                    (error :null))))
-        (and (stringp resp) resp)))
+      (angelia-client-files--executable-p host remote))
      ((eq operation 'file-regular-p)
-      (let ((attrs (angelia-client-files--file-attributes host remote)))
-        (and attrs (null (car attrs)))))
+      (angelia-client-files--stat-p host remote :regular))
+     ((eq operation 'file-symlink-p)
+      (let ((type (car (angelia-client-files--file-attributes host remote))))
+        (and (stringp type) type)))
+     ((eq operation 'exec-path)
+      (append (car (angelia-client-files--path-index host)) nil))
+     ((eq operation 'make-process)
+      (angelia-client-files--make-process host remote-dir args))
      ((eq operation 'file-equal-p)
       ;; Two files are equal iff same host + same normalized remote path.  The
       ;; default delegation wrongly returns t for any two angelia paths (it
@@ -921,28 +1165,20 @@ Unrecognized operations fall through to the default handler chain."
       (angelia-client-files--file-newer-than host remote (nth 1 args)))
      ((eq operation 'access-file)
       ;; Signal like the local primitive when the file is not accessible.
-      (unless (angelia-client-files--rpc-bool host 'file/exists remote)
+      (unless (angelia-client-files--stat-p host remote :readable 'fresh)
         (signal 'file-missing (list (or (nth 1 args) "Opening input file")
                                     (nth 0 args))))
       nil)
      ((eq operation 'file-system-info)
       (angelia-client-files--system-info host remote))
      ((eq operation 'lock-file)
-      (angelia-client-call host 'file/lock
-                           (angelia-client-files--params
-                            "path" remote
-                            "owner" (angelia-client-files--lock-owner)))
-      nil)
+      (angelia-client-files--lock host remote (nth 0 args)))
      ((eq operation 'unlock-file)
-      (angelia-client-call host 'file/unlock
-                           (angelia-client-files--params
-                            "path" remote
-                            "owner" (angelia-client-files--lock-owner)))
-      nil)
+      (angelia-client-files--unlock host remote))
      ((eq operation 'file-locked-p)
       (angelia-client-files--locked-p host remote))
      ((eq operation 'file-attributes)
-      (angelia-client-files--file-attributes host remote))
+      (angelia-client-files--file-attributes host remote nil (nth 1 args)))
      ((eq operation 'file-modes)
       (angelia-client-files--file-modes host remote))
      ((eq operation 'set-file-modes)
@@ -1022,9 +1258,21 @@ Unrecognized operations fall through to the default handler chain."
          (list shell-file-name nil buffer-spec nil
                shell-command-switch cmd))))
      ((eq operation 'file-remote-p)
-      ;; Return the prefix that uniquely identifies the connection: magit
-      ;; uses this as a key to decide "is this remote at all and which one".
-      (concat angelia-client-files--prefix host ":"))
+      ;; (file-remote-p FILE &optional IDENTIFICATION CONNECTED).  Without
+      ;; IDENTIFICATION, return the prefix that names the connection: magit
+      ;; uses it as a key to decide "is this remote at all and which one".
+      (when (or (memq (nth 2 args) '(nil never))
+                (angelia-client--existing-live-connection host))
+        (pcase (nth 1 args)
+          ('method "angelia")
+          ('host host)
+          ('localname (cdr effective))
+          ((or 'user 'hop) nil)
+          (_ (concat angelia-client-files--prefix host ":")))))
+     ((eq operation 'set-visited-file-modtime)
+      ;; Emacs only asks when no time was given: record the current one.
+      (angelia-client-files--set-modtime
+       (angelia-client-files--content-mtime host remote)))
      ((eq operation 'unhandled-file-name-directory)
       ;; Some local routines need a chdir-able directory (dired does this
       ;; for its buffer's `default-directory').  We don't have a remote

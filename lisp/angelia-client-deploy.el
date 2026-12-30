@@ -65,6 +65,22 @@
   "Return S truncated to N characters with an ellipsis when clipped."
   (if (<= (length s) n) s (concat (substring s 0 n) "…")))
 
+(defun angelia-client--brief (value n)
+  "Return VALUE printed for the log in at most N characters.
+Long strings (file chunks) are clipped before printing, so logging a large
+payload does not cost a full copy of it."
+  (cl-flet ((clip (x) (if (stringp x) (angelia-client--truncate x n) x)))
+    (angelia-client--truncate
+     (format "%S" (cond
+                   ((hash-table-p value)
+                    (let (kv)
+                      (maphash (lambda (k v) (push (cons k (clip v)) kv)) value)
+                      (nreverse kv)))
+                   ((and (consp value) (proper-list-p value))
+                    (mapcar #'clip value))
+                   (t (clip value))))
+     n)))
+
 ;; ---------------------------------------------------------------------------
 ;; Local server source location + SHA1.
 
@@ -183,7 +199,10 @@ captures stderr to a temp file so we can read it back as a string."
   (angelia-client--log "ssh %s: %s%s"
                        host command
                        (if stdin (format " (+%d bytes stdin)" (length stdin)) ""))
-  (let* ((stderr-file (make-temp-file "angelia-ssh-stderr-"))
+  ;; `call-process' asks the file handler about `default-directory'.  When that
+  ;; is an Angelia URL, the question would re-enter connect without end.
+  (let* ((default-directory temporary-file-directory)
+         (stderr-file (make-temp-file "angelia-ssh-stderr-"))
          (coding-system-for-write 'binary)
          (coding-system-for-read  'binary))
     (unwind-protect
@@ -260,6 +279,44 @@ shell-family-dependent, hard-to-diagnose ways."
     (_
      (concat "bash --login -c " (angelia-client--unix-quote bash-command)))))
 
+(defun angelia-client--login-wrap-any (host bash-command)
+  "Like `angelia-client--login-wrap', but never probes HOST first.
+Once the shell family is known this is exactly `login-wrap'.  Before that, the
+family is decided on the remote side: a tiny sh script, valid under every
+default shell, looks at $SHELL and loads the login environment the same way.
+That saves the separate ssh login the probe would cost on a first connect."
+  (if (gethash host angelia-client--remote-shell-family)
+      (angelia-client--login-wrap host bash-command)
+    (when (string-match-p "'" bash-command)
+      (error "angelia: remote command must not contain single quotes: %s"
+             bash-command))
+    (mapconcat
+     #'identity
+     (list
+      "exec /bin/sh -c"
+      (concat "'ANGELIA_CMD=$1; export ANGELIA_CMD; case \"$SHELL\" in "
+              "*csh) exec \"$SHELL\" -c \"$2\";; "
+              "*zsh) exec \"$SHELL\" -c \"$3\";; "
+              "*) exec bash --login -c \"$1\";; esac'")
+      "angelia"
+      (angelia-client--unix-quote (concat "unset ANGELIA_CMD; " bash-command))
+      (concat "'if ( -e /etc/csh.login ) source /etc/csh.login >& /dev/null; "
+              "if ( -e ~/.login ) source ~/.login >& /dev/null; "
+              "exec bash -c \"$ANGELIA_CMD\"'")
+      (concat "'[ -f /etc/zprofile ] && source /etc/zprofile >/dev/null 2>&1; "
+              "[ -f ~/.zprofile ] && source ~/.zprofile >/dev/null 2>&1; "
+              "exec bash -c \"$ANGELIA_CMD\"'"))
+     " ")))
+
+(defun angelia-client--remember-shell (host shell)
+  "Record the family of SHELL (HOST's $SHELL), as the server reported it."
+  (when (and (stringp shell) (not (string-empty-p shell)))
+    (puthash host
+             (cond ((string-suffix-p "csh" shell) 'csh)
+                   ((string-suffix-p "zsh" shell) 'zsh)
+                   (t 'sh))
+             angelia-client--remote-shell-family)))
+
 (defun angelia-client--ssh-run (host args &optional stdin)
   "Run ARGS (joined into one command) on HOST under its remote LOGIN environment.
 The remote login shell sources its profile (so PATH etc. match an interactive
@@ -267,7 +324,7 @@ login) before bash executes the command; see `angelia-client--login-wrap'.
 Optionally feeds STDIN bytes.  Returns a plist (:exit N :stdout S :stderr S)."
   (angelia-client--ssh-run-raw
    host
-   (angelia-client--login-wrap host (string-join args " "))
+   (angelia-client--login-wrap-any host (string-join args " "))
    stdin))
 
 (defun angelia-client--deploy-error (msg host res &rest extra)
@@ -281,10 +338,27 @@ Optionally feeds STDIN bytes.  Returns a plist (:exit N :stdout S :stderr S)."
 ;; ---------------------------------------------------------------------------
 ;; The deploy itself.
 
-(defun angelia-client--remote-emacs-version (host)
-  "Return the remote Emacs major version number on HOST, or signal an error.
-Runs `emacs --version' and parses the first line."
-  (let* ((res (angelia-client--ssh-run host '("emacs --version")))
+(defconst angelia-client--sha1-of-stdin
+  "(if command -v sha1sum >/dev/null 2>&1; then sha1sum; else shasum; fi)"
+  "Shell snippet that prints the SHA1 of its stdin on Linux and macOS alike.")
+
+(defun angelia-client--parse-sha1 (out)
+  "Return the last SHA1 printed in OUT, or nil.
+The SHA1 of empty input means \"no real file there\" and also yields nil."
+  (let ((start 0) sha)
+    (while (string-match "\\b[0-9a-f]\\{40\\}\\b" out start)
+      (setq sha (match-string 0 out) start (match-end 0)))
+    (unless (equal sha "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+      sha)))
+
+(defun angelia-client--probe-remote (host)
+  "Check HOST in one ssh login; return the SHA1 of its server file, or nil.
+Signals `angelia-client-deploy-error' when Emacs is missing or older than 27."
+  (let* ((res (angelia-client--ssh-run
+               host
+               (list (format "emacs --version && { cat %s 2>/dev/null | %s; }"
+                             angelia-client--remote-server-path
+                             angelia-client--sha1-of-stdin))))
          (out (plist-get res :stdout)))
     (unless (zerop (plist-get res :exit))
       (angelia-client--deploy-error
@@ -294,41 +368,29 @@ Runs `emacs --version' and parses the first line."
       (unless (and ver (>= ver 27))
         (signal 'angelia-client-deploy-error
                 (list "Remote Emacs is older than 27"
-                      :host host :version ver :stdout out)))
-      ver)))
-
-(defun angelia-client--remote-sha1 (host)
-  "Return the SHA1 of the deployed server source on HOST, or nil if missing.
-Empty/missing file produces the well-known SHA1 of empty input, which never
-matches a real source -- so a `nil' return here is just a friendlier signal
-to the caller that a fresh upload is required."
-  (let* ((res (angelia-client--ssh-run
-               host
-               (list (format "cat %s 2>/dev/null | if command -v sha1sum >/dev/null 2>&1; then sha1sum; else shasum; fi"
-                             angelia-client--remote-server-path))))
-         (out (plist-get res :stdout)))
-    (when (string-match "\\([0-9a-f]\\{40\\}\\)" out)
-      (let ((sha (match-string 1 out)))
-        ;; SHA1 of empty input -- treat as "no real file there".
-        (unless (equal sha "da39a3ee5e6b4b0d3255bfef95601890afd80709")
-          sha)))))
+                      :host host :version ver :stdout out))))
+    (angelia-client--parse-sha1 out)))
 
 (defun angelia-client--upload-server (host)
-  "Stream the cached server source bytes to HOST via `cat > REMOTE-PATH'.
-Signals `angelia-client-deploy-error' on a non-zero exit or post-upload
-SHA1 mismatch."
+  "Stream the server source to HOST and verify it, in one ssh login.
+The bytes land in a sibling file that is renamed into place, so another client
+connecting meanwhile never loads half a server.  Signals
+`angelia-client-deploy-error' on failure or on a SHA1 mismatch."
   (angelia-client--log "deploy: uploading %d bytes to %s:%s"
                        (length angelia-client--server-source)
                        host angelia-client--remote-server-path)
-  (let ((res (angelia-client--ssh-run
-              host
-              (list (format "cat > %s" angelia-client--remote-server-path))
-              angelia-client--server-source)))
+  (let* ((path angelia-client--remote-server-path)
+         (res (angelia-client--ssh-run
+               host
+               (list (format "mkdir -p %s && cat > %s.$$ && mv -f %s.$$ %s && %s < %s"
+                             angelia-client--remote-cache-dir
+                             path path path
+                             angelia-client--sha1-of-stdin path))
+               angelia-client--server-source))
+         (after (angelia-client--parse-sha1 (plist-get res :stdout))))
     (unless (zerop (plist-get res :exit))
       (angelia-client--deploy-error
-       "Failed to upload server source" host res)))
-  ;; Verify the bytes landed intact.
-  (let ((after (angelia-client--remote-sha1 host)))
+       "Failed to upload server source" host res))
     (unless (equal after angelia-client--server-sha1)
       (signal 'angelia-client-deploy-error
               (list "Post-upload SHA1 mismatch"
@@ -339,35 +401,22 @@ SHA1 mismatch."
 
 (defun angelia-client-deploy (host &optional force)
   "Ensure HOST has a current angelia-server.el deployed.
-Returns the absolute remote path to the server source.  Idempotent: when
-the remote SHA1 matches the embedded one this is a quick no-op probe.
-When FORCE is non-nil the SHA1 check is skipped and the source is always
-re-uploaded; use this to force a reload of the server after source changes.
-Signals `angelia-client-deploy-error' on any failure."
+Returns the remote path to the server source.  Idempotent: when the remote
+SHA1 matches the embedded one, nothing is uploaded.  When FORCE is non-nil the
+source is always re-uploaded; use this to reload the server after source
+changes.  Signals `angelia-client-deploy-error' on any failure.
+
+A normal connect does not call this: the launch command checks the SHA1 itself
+and only reports back when the file is missing or stale."
   (interactive "sHost: ")
   (angelia-client--log "deploy: starting host=%s embedded-sha1=%s force=%s"
                        host angelia-client--server-sha1 (and force t))
-  ;; 1. Emacs >= 27 on remote.
-  (angelia-client--remote-emacs-version host)
-  ;; 2. Cache directory.
-  (let ((res (angelia-client--ssh-run
-              host
-              (list (format "mkdir -p %s" angelia-client--remote-cache-dir)))))
-    (unless (zerop (plist-get res :exit))
-      (angelia-client--deploy-error
-       "Failed to create remote cache directory" host res)))
-  ;; 3. SHA1 probe -> short-circuit if cached copy is current (skipped when forced).
-  (let ((remote-sha (and (not force) (angelia-client--remote-sha1 host))))
-    (angelia-client--log "deploy: remote sha1=%s embedded sha1=%s"
-                         (or remote-sha (if force "<skipped>" "<missing>"))
-                         angelia-client--server-sha1)
-    (if (equal remote-sha angelia-client--server-sha1)
-        (progn
-          (angelia-client--log "deploy: sha1 match -> skip upload")
-          angelia-client--remote-server-path)
-      ;; 4. Upload + verify.
-      (angelia-client--upload-server host)
-      angelia-client--remote-server-path)))
+  (let ((remote-sha (angelia-client--probe-remote host)))
+    (angelia-client--log "deploy: remote sha1=%s" (or remote-sha "<missing>"))
+    (if (and (not force) (equal remote-sha angelia-client--server-sha1))
+        (angelia-client--log "deploy: sha1 match -> skip upload")
+      (angelia-client--upload-server host))
+    angelia-client--remote-server-path))
 
 (provide 'angelia-client-deploy)
 ;;; angelia-client-deploy.el ends here

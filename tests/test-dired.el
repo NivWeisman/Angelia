@@ -131,6 +131,8 @@
 
 (ert-deftest test-file-writable-p-rpc ()
   "`file-writable-p' is true for a writable file and false under a read-only dir."
+  ;; Permission bits do not stop root.
+  (skip-unless (not (zerop (user-uid))))
   (angelia-tests-ensure-no-connections)
   (with-angelia-connection angelia-tests--dired-host _conn
     (let* ((dir (file-name-as-directory

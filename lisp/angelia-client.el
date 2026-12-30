@@ -29,6 +29,15 @@
 (define-error 'angelia-client-session-error
   "Angelia session error (missing id or unknown session)")
 
+;; Both are `jsonrpc-error's, so callers that only care that a request failed can
+;; keep catching that.  Callers that must not mistake a dead link for an answer
+;; -- "does this file exist?" -- catch these first.
+(define-error 'angelia-client-connection-lost
+  "Angelia connection lost" 'jsonrpc-error)
+
+(define-error 'angelia-client-timeout
+  "Angelia request timed out" 'jsonrpc-error)
+
 (cl-defstruct (angelia-client--conn
                (:constructor angelia-client--conn-create))
   "Bookkeeping for one live host connection.
@@ -43,12 +52,17 @@ complete message in one pass, so a response and its first notifications can
 both be processed before the synchronous requester regains control to
 register.  `angelia-client-register-session' replays the queue.
 
+`busy-sessions' maps a session whose callback is running to the events that
+arrived meanwhile, newest first: a callback may wait for another request, and
+its session's later events must not overtake it.
+
 `closed-sessions' holds tombstones (session id -> close time) for sessions
 this side closed on purpose, so their late events are dropped instead of
 queued."
   host process jsonrpc stderr-buffer
   (sessions (make-hash-table :test #'equal))
   (pending-events (make-hash-table :test #'equal))
+  (busy-sessions (make-hash-table :test #'equal))
   (closed-sessions (make-hash-table :test #'equal)))
 
 (defvar angelia-client--connections (make-hash-table :test #'equal)
@@ -88,11 +102,104 @@ is not mistaken for an unexpected drop and auto-reconnected.")
   "Set of hosts (string -> t) with a background reconnect already in flight,
 so overlapping shutdown events don't stack multiple reconnect loops.")
 
+(defvar angelia-client--connecting (make-hash-table :test #'equal)
+  "Set of hosts (string -> t) whose connect is in progress.
+A file operation that arrives meanwhile fails instead of connecting again.")
+
+(defvar angelia-client--host-info (make-hash-table :test #'equal)
+  "Map HOST to the plist its server returned from `server/version'.")
+
+(defvar angelia-client--exiting nil
+  "Non-nil once Emacs is exiting: nothing may connect or wait any more.")
+
+(defvar angelia-client-before-exit-functions nil
+  "Functions of no arguments run on exit while connections still work.")
+
+(defun angelia-client--on-kill-emacs ()
+  "Release remote state, then forbid any further remote request.
+Emacs kills ssh before it unlocks modified buffers, so an unlock request made
+from there would wait for a reply that cannot come."
+  (unless angelia-client--exiting
+    (run-hook-wrapped 'angelia-client-before-exit-functions
+                      (lambda (fn) (ignore-errors (funcall fn)) nil))
+    (setq angelia-client--exiting t)))
+
+;; Last on the hook, so other exit functions can still save remote files.
+(add-hook 'kill-emacs-hook #'angelia-client--on-kill-emacs 100)
+
+;; ---------------------------------------------------------------------------
+;; Deferred callbacks.
+;;
+;; User callbacks never run inside jsonrpc's process filter.  A callback that
+;; makes a request of its own would wait there for a reply which that same,
+;; still-running filter has to parse.  Callbacks are queued instead, and run
+;; from a timer or from whichever Angelia wait loop comes first.
+
+(defvar angelia-client--deferred nil "Queued callbacks, oldest first.")
+(defvar angelia-client--deferred-tail nil "Last cons of `angelia-client--deferred'.")
+(defvar angelia-client--deferred-timer nil "Non-nil while a drain is scheduled.")
+
+(defun angelia-client--schedule-drain ()
+  "Make sure a timer will drain the deferred callbacks."
+  (unless angelia-client--deferred-timer
+    (setq angelia-client--deferred-timer
+          (run-at-time 0 nil (lambda ()
+                               (setq angelia-client--deferred-timer nil)
+                               (angelia-client--drain))))))
+
+(defun angelia-client--defer (fn &rest args)
+  "Queue a call of FN with ARGS, to run in order outside the process filter."
+  (let ((cell (list (cons fn args))))
+    (if angelia-client--deferred
+        (setcdr angelia-client--deferred-tail cell)
+      (setq angelia-client--deferred cell))
+    (setq angelia-client--deferred-tail cell))
+  (angelia-client--schedule-drain))
+
+(defun angelia-client--drain ()
+  "Run the queued callbacks in order.
+A callback may wait for a later one, so while one runs the rest stay reachable
+through the timer and through nested wait loops."
+  (while angelia-client--deferred
+    (let ((call (pop angelia-client--deferred)))
+      (when angelia-client--deferred (angelia-client--schedule-drain))
+      (condition-case err
+          (apply (car call) (cdr call))
+        (error (angelia-client--log-error "deferred callback" err))))))
+
+(defconst angelia-client--read-size (* 1024 1024)
+  "`read-process-output-max' for Angelia connections.
+Emacs's default of 4 KB hands a 64 KB file chunk over in over twenty pieces.")
+
+(defun angelia-client--wait-until (pred timeout proc)
+  "Process input until PRED returns non-nil or TIMEOUT seconds pass.
+PROC is the connection process the answer comes from; naming it makes Emacs
+return as soon as it has read something, instead of when the interval is over.
+Returns PRED's last value.  Safe to nest: an outer wait picks up its own answer
+after the inner one returns, whichever arrived first."
+  (let ((deadline (+ (float-time) timeout))
+        (read-process-output-max angelia-client--read-size)
+        value)
+    ;; PRED goes first: events that came with an answer must stay queued until
+    ;; the caller has seen that answer and registered for them.
+    (while (not (or (setq value (funcall pred))
+                    (progn (angelia-client--drain)
+                           (setq value (funcall pred)))
+                    (> (float-time) deadline)))
+      ;; Emacs 30's jsonrpc hands messages over from timers; the second call
+      ;; runs those right after input arrived rather than one interval later.
+      (when (accept-process-output proc 0.05)
+        (accept-process-output nil 0)))
+    value))
+
 ;; ---------------------------------------------------------------------------
 ;; Helpers.
 
 (defun angelia-client--ssh-args (host remote-path)
   "Build the argv list that launches the remote server on HOST.
+Exits with 96 when HOST has no Emacs, and with 97 when REMOTE-PATH is missing
+or is not the server this client embeds; see `angelia-client--launch'.
+
 Creates a named FIFO on the remote, copies SSH stdin into it via a
 background `cat', then starts emacs reading from the FIFO via
 ANGELIA_STDIN_FIFO.  This avoids the Linux-only /proc/PID/fd/0 trick
@@ -107,11 +214,18 @@ default login shell (csh/tcsh included); see `angelia-client--login-wrap'."
                             "ANGELIA_STDIN_FIFO=\"$f\" "
                             "emacs -Q --batch -l "
                             remote-path   ; tilde path: must remain unquoted for bash expansion
-                            " -f angelia-server-main"))
+                            ;; The server reads the FIFO.  Its own stdin must
+                            ;; not compete for the bytes `cat' is copying.
+                            " -f angelia-server-main </dev/null"))
          ;; exec 3<&0 saves SSH stdin before bash nullifies it for background jobs.
          ;; <&3 in the cat invocation is an explicit redirect that overrides the
          ;; implicit /dev/null redirection bash applies to async commands.
-         (script    (concat "exec 3<&0; f=$(mktemp -u) && mkfifo -m 0600 \"$f\" && "
+         (check     (format (concat "command -v emacs >/dev/null 2>&1 || exit 96; "
+                                    "case \"$(cat %s 2>/dev/null | %s)\" in "
+                                    "%s*) ;; *) exit 97;; esac; ")
+                            remote-path angelia-client--sha1-of-stdin
+                            angelia-client--server-sha1))
+         (script    (concat check "exec 3<&0; f=$(mktemp -u) && mkfifo -m 0600 \"$f\" && "
                             "{ cat <&3 > \"$f\" 3<&- & } && exec 3<&- && "
                             emacs-cmd "; rm -f \"$f\"")))
     (append
@@ -121,7 +235,7 @@ default login shell (csh/tcsh included); see `angelia-client--login-wrap'."
      (when (> angelia-client-keepalive-interval 0)
        (list "-o" (format "ServerAliveInterval=%d" angelia-client-keepalive-interval)
              "-o" (format "ServerAliveCountMax=%d" angelia-client-keepalive-count)))
-     (list host (angelia-client--login-wrap host script)))))
+     (list host (angelia-client--login-wrap-any host script)))))
 
 (defun angelia-client--stderr-buffer-name (host)
   "Return the buffer name that captures the remote process's stderr for HOST."
@@ -159,8 +273,10 @@ down the live replacement.  If the drop was unexpected (not an explicit
 `angelia-client-disconnect') and `angelia-client-auto-reconnect' is on, schedule
 a background reconnect."
   (let ((conn (gethash host angelia-client--connections)))
-    (if (and proc conn (not (eq (angelia-client--conn-process conn) proc)))
-        (angelia-client--log "stale shutdown for host=%s (superseded); ignoring" host)
+    (if (and proc (or (null conn)
+                      (not (eq (angelia-client--conn-process conn) proc))))
+        ;; Superseded, or it never finished connecting (connect reports that).
+        (angelia-client--log "stale shutdown for host=%s; ignoring" host)
       (angelia-client--log "shutdown callback fired for host=%s" host)
       (when (fboundp 'angelia-client-lsp--cleanup-host)
         (angelia-client-lsp--cleanup-host host))
@@ -168,6 +284,7 @@ a background reconnect."
         (delete-process (angelia-client--conn-process conn)))
       (remhash host angelia-client--connections)
       (when (and angelia-client-auto-reconnect
+                 (not angelia-client--exiting)
                  (> angelia-client-reconnect-max-attempts 0)
                  (not (gethash host angelia-client--disconnecting))
                  (not (gethash host angelia-client--reconnecting)))
@@ -202,89 +319,156 @@ On success runs `angelia-client-after-connect-functions' (already triggered by
 ;; ---------------------------------------------------------------------------
 ;; Connect / disconnect.
 
+(define-error 'angelia-client--needs-deploy "Remote server file is missing or stale")
+
+(defun angelia-client--no-events-args ()
+  "Return the initargs that turn off jsonrpc's events buffer in this Emacs."
+  (if (boundp 'jsonrpc-event-hook)      ; new in the jsonrpc of Emacs 30
+      '(:events-buffer-config (:size 0))
+    '(:events-buffer-scrollback-size 0)))
+
+(defun angelia-client--launch (host)
+  "Start the server on HOST over one ssh login and return the connection.
+Signals `angelia-client--needs-deploy' when the file on HOST is not the server
+this client embeds, `angelia-client-version-mismatch' when the server that came
+up reports another SHA1, and `angelia-client-deploy-error' when none came up."
+  (let* ((read-process-output-max angelia-client--read-size)
+         (stderr-buf (angelia-client--make-stderr-buffer host))
+         (cmd (angelia-client--ssh-args host angelia-client--remote-server-path))
+         proc conn ok)
+    (angelia-client--log "connect: ssh cmd=%S" cmd)
+    (unwind-protect
+        (progn
+          (setq proc (make-process
+                      :name (format "angelia-ssh<%s>" host)
+                      :command cmd
+                      ;; jsonrpc counts bytes in a multibyte buffer, so the pipe
+                      ;; has to decode; `binary' miscounts non-ASCII replies.
+                      :coding 'utf-8-emacs-unix
+                      :connection-type 'pipe
+                      :noquery t
+                      :stderr stderr-buf))
+          (angelia-client--log "connect: pid=%s" (process-id proc))
+          (setq conn
+                (angelia-client--conn-create
+                 :host host
+                 :process proc
+                 :stderr-buffer stderr-buf
+                 :jsonrpc
+                 (apply
+                  #'make-instance
+                  'jsonrpc-process-connection
+                  :name (format "angelia<%s>" host)
+                  :process proc
+                  :notification-dispatcher
+                  (lambda (_c method params)
+                    (angelia-client--defer
+                     #'angelia-client--dispatch-notification
+                     host method params))
+                  :request-dispatcher
+                  (lambda (_c method _params)
+                    (angelia-client--log
+                     "unexpected server request: %s" method)
+                    (signal 'jsonrpc-error
+                            `((jsonrpc-error-code . -32601)
+                              (jsonrpc-error-message
+                               . ,(format "Client does not handle %s" method)))))
+                  :on-shutdown
+                  (lambda (_c) (angelia-client--on-shutdown host proc))
+                  ;; We keep our own, clipped log.  jsonrpc's pretty-prints
+                  ;; every message in full, file contents included.
+                  (angelia-client--no-events-args))))
+          (let* ((resp (condition-case err
+                           (tempus-measure
+                               (format "client handshake server/version on %s" host)
+                             (angelia-client--request conn 'server/version nil 30))
+                         (angelia-client-connection-lost
+                          (angelia-client--launch-failed host proc stderr-buf err))))
+                 (remote-sha (plist-get resp :sha1)))
+            (angelia-client--log "handshake: remote-sha=%s embedded-sha=%s"
+                                 remote-sha angelia-client--server-sha1)
+            (unless (equal remote-sha angelia-client--server-sha1)
+              (signal 'angelia-client-version-mismatch
+                      (list :host host
+                            :expected angelia-client--server-sha1
+                            :got remote-sha)))
+            (angelia-client--remember-shell host (plist-get resp :shell))
+            (puthash host resp angelia-client--host-info))
+          (setq ok t)
+          conn)
+      (when (and proc (not ok) (process-live-p proc))
+        (delete-process proc)))))
+
+(defun angelia-client--launch-failed (host proc stderr-buf err)
+  "Signal why PROC, the ssh that should run HOST's server, ended early.
+STDERR-BUF holds what it printed; ERR is the original error."
+  (let ((status (process-exit-status proc)))
+    (accept-process-output nil 0.05)    ; stderr has its own pipe
+    (cond
+     ((eql status 97) (signal 'angelia-client--needs-deploy (list host)))
+     ((eql status 96)
+      (signal 'angelia-client-deploy-error
+              (list "Cannot run emacs on remote host" :host host :exit status)))
+     (t
+      (signal 'angelia-client-deploy-error
+              (list "Could not start the remote server" :host host :exit status
+                    :stderr (with-current-buffer stderr-buf
+                              (string-trim
+                               (buffer-substring-no-properties
+                                (max (point-min) (- (point-max) 400))
+                                (point-max))))
+                    :cause (error-message-string err)))))))
+
 (defun angelia-client-connect (host)
   "Connect to HOST (an `ssh' destination string).  Returns the connection.
-Idempotent: a live connection for HOST is returned unchanged.  Deploys the
-server source on demand, spawns `ssh host emacs --batch -l <path> -f
-angelia-server-main', wraps the pipe in `jsonrpc-process-connection', and
-verifies the server's SHA1 matches the bundled client copy.  Signals
-`angelia-client-version-mismatch' on hash divergence; signals other errors
-on transport / handshake failure (cleaning up the dead process first)."
+Idempotent: a live connection for HOST is returned unchanged.  Costs one ssh
+login when the server file on HOST is current; otherwise the file is uploaded
+first.  Verifies that the server's SHA1 matches the bundled client copy and
+signals `angelia-client-version-mismatch' if it still differs after a fresh
+upload; signals other errors on transport / handshake failure."
   (interactive (list (read-string "Host: " "localhost")))
   (or (angelia-client--existing-live-connection host)
-      (let (proc jrpc conn stderr-buf remote-path cmd)
+      (let (conn)
+        (when angelia-client--exiting
+          (signal 'angelia-client-not-connected (list :host host :reason "exiting")))
+        (when (gethash host angelia-client--connecting)
+          (signal 'angelia-client-not-connected
+                  (list :host host :reason "connect in progress")))
         (angelia-client--log "connect: starting host=%s" host)
-        (setq remote-path (angelia-client-deploy host)
-              stderr-buf (angelia-client--make-stderr-buffer host)
-              cmd (angelia-client--ssh-args host remote-path))
-        (angelia-client--log "connect: ssh cmd=%S" cmd)
-        (condition-case err
-            (progn
-              (setq proc (make-process
-                          :name (format "angelia-ssh<%s>" host)
-                          :command cmd
-                          :coding 'binary
-                          :connection-type 'pipe
-                          :noquery t
-                          :stderr stderr-buf))
-              (angelia-client--log "connect: pid=%s" (process-id proc))
-              (setq jrpc (make-instance
-                          'jsonrpc-process-connection
-                          :name (format "angelia<%s>" host)
-                          :process proc
-                          :notification-dispatcher
-                          (lambda (_c method params)
-                            (angelia-client--dispatch-notification
-                             host method params))
-                          :request-dispatcher
-                          (lambda (_c method _params)
-                            (angelia-client--log
-                             "unexpected server request: %s" method)
-                            (signal 'jsonrpc-error
-                                    `((jsonrpc-error-code . -32601)
-                                      (jsonrpc-error-message
-                                       . ,(format "Client does not handle %s" method)))))
-                          :on-shutdown
-                          (lambda (_c) (angelia-client--on-shutdown host proc))))
-              (setq conn (angelia-client--conn-create
-                          :host host
-                          :process proc
-                          :jsonrpc jrpc
-                          :stderr-buffer stderr-buf))
-              (puthash host conn angelia-client--connections)
-              ;; Handshake.  jsonrpc.el decodes results as plists with
-              ;; keyword keys (`:sha1', `:emacs_version', etc.).
-              (let* ((resp (tempus-measure (format "client handshake server/version on %s" host)
-                             (jsonrpc-request jrpc 'server/version nil :timeout 10)))
-                     (remote-sha (plist-get resp :sha1)))
-                (angelia-client--log
-                 "handshake: remote-sha=%s embedded-sha=%s"
-                 remote-sha angelia-client--server-sha1)
-                (unless (equal remote-sha angelia-client--server-sha1)
-                  (signal 'angelia-client-version-mismatch
-                          (list :host host
-                                :expected angelia-client--server-sha1
-                                :got remote-sha))))
-              (angelia-client--log "connect: ok host=%s" host)
-              ;; Let dependents (e.g. file-notify watch re-registration) react to
-              ;; a fresh connection.  Errors in a hook fn must not fail connect:
-              ;; the connection is already up and healthy, and this variable is
-              ;; a public extension point -- so contain them per-function (one
-              ;; broken hook neither skips the others nor bubbles into the
-              ;; cleanup branch below, which would tear the live process down).
-              (run-hook-wrapped
-               'angelia-client-after-connect-functions
-               (lambda (fn)
-                 (condition-case hook-err
-                     (funcall fn host)
-                   (error (angelia-client--log-error "after-connect hook" hook-err)))
-                 nil))
-              conn)
-          (error
-           (angelia-client--log-error "connect" err)
-           (when (and proc (process-live-p proc)) (delete-process proc))
-           (remhash host angelia-client--connections)
-           (signal (car err) (cdr err)))))))
+        (puthash host t angelia-client--connecting)
+        (unwind-protect
+            ;; The current buffer may live on HOST itself; starting ssh from
+            ;; such a directory would ask the file handler to connect first.
+            (let ((default-directory temporary-file-directory))
+              (condition-case err
+                  (setq conn
+                        (condition-case nil
+                            (angelia-client--launch host)
+                          (angelia-client--needs-deploy
+                           (angelia-client-deploy host)
+                           (angelia-client--launch host))
+                          (angelia-client-version-mismatch
+                           (angelia-client-deploy host 'force)
+                           (angelia-client--launch host))))
+                (error
+                 (angelia-client--log-error "connect" err)
+                 (signal (car err) (cdr err))))
+              (puthash host conn angelia-client--connections))
+          (remhash host angelia-client--connecting))
+        (angelia-client--note-change)
+        (angelia-client--log "connect: ok host=%s" host)
+        ;; Let dependents (e.g. file-notify watch re-registration) react to a
+        ;; fresh connection.  This variable is a public extension point, so
+        ;; errors are contained per function: a broken hook neither fails the
+        ;; healthy connection nor skips the other hooks.
+        (run-hook-wrapped
+         'angelia-client-after-connect-functions
+         (lambda (fn)
+           (condition-case hook-err
+               (funcall fn host)
+             (error (angelia-client--log-error "after-connect hook" hook-err)))
+           nil))
+        conn)))
 
 (defun angelia-client-disconnect (host)
   "Tear down the live connection to HOST, if any.
@@ -342,7 +526,7 @@ the SHA1 manually, or to recover a host with a corrupted remote copy."
 Currently only `session/event' is meaningful; everything else is logged."
   (let ((method-str (if (symbolp method) (symbol-name method) method)))
     (angelia-client--log "notification[%s]: %s %s" host method-str
-                         (angelia-client--truncate (format "%S" params) 300))
+                         (angelia-client--brief params 300))
     (cond
      ((equal method-str "session/event")
       (angelia-client--handle-session-event host params))
@@ -409,6 +593,25 @@ on purpose (tombstoned), in which case they are dropped."
         (angelia-client--log
          "session/event for unregistered session=%s kind=%s (queued)" session kind)
         (angelia-client--queue-pending-event conn session params))))
+     ((let ((busy (gethash session (angelia-client--conn-busy-sessions conn) 'no)))
+        (unless (eq busy 'no)
+          (puthash session (cons params busy)
+                   (angelia-client--conn-busy-sessions conn))
+          t)))
+     (t
+      (let ((busy (angelia-client--conn-busy-sessions conn))
+            later)
+        (puthash session nil busy)
+        (unwind-protect
+            (angelia-client--run-session-callback sessions session kind entry params)
+          (setq later (nreverse (gethash session busy)))
+          (remhash session busy))
+        (dolist (p later) (angelia-client--handle-session-event host p)))))))
+
+(defun angelia-client--run-session-callback (sessions session kind entry params)
+  "Call the callback in ENTRY for the event PARAMS of KIND on SESSION.
+An `end' event also removes the entry from SESSIONS."
+    (cond
      ((equal kind "end")
       (let ((on-end (plist-get entry :on-end)))
         (remhash session sessions)
@@ -423,7 +626,7 @@ on purpose (tombstoned), in which case they are dropped."
           (condition-case err (funcall on-event kind params)
             (error
              (angelia-client--log-error
-              (format "session=%s on-event kind=%s" session kind) err)))))))))
+              (format "session=%s on-event kind=%s" session kind) err))))))))
 
 (defun angelia-client-register-session (conn session on-event on-end)
   "Register ON-EVENT / ON-END for SESSION on CONN; replay queued events.
@@ -467,9 +670,7 @@ event) and the optional ON-END (called once with the terminal PARAMS-PLIST).
 Returns the session id (a string).  Signals `angelia-client-session-error'
 if the server's response lacks a session id."
   (let* ((conn (angelia-client-connection host))
-         (result (jsonrpc-request (angelia-client--conn-jsonrpc conn)
-                                  method params
-                                  :timeout (or timeout 30)))
+         (result (angelia-client--request conn method params timeout))
          (session (plist-get result :session)))
     (unless (stringp session)
       (signal 'angelia-client-session-error
@@ -478,6 +679,21 @@ if the server's response lacks a session id."
     (angelia-client--log "session opened: host=%s session=%s method=%s"
                          host session method)
     session))
+
+(defun angelia-client--await-session (conn pred timeout what &optional on-timeout)
+  "Wait until PRED holds for a stream on CONN; signal if it cannot any more.
+WHAT names the operation in errors.  After TIMEOUT seconds ON-TIMEOUT is called
+and `angelia-client-timeout' signalled.  A dropped connection is reported at
+once: its events will never come."
+  (let ((proc (angelia-client--conn-process conn)))
+    (unless (angelia-client--wait-until
+             (lambda () (or (funcall pred) (not (process-live-p proc))))
+             timeout proc)
+      (when on-timeout (funcall on-timeout))
+      (signal 'angelia-client-timeout (list (concat what ": timed out"))))
+    (unless (funcall pred)
+      (signal 'angelia-client-connection-lost
+              (list (concat what ": connection lost"))))))
 
 (defun angelia-client-send-to-session (host session method params &optional timeout)
   "Call METHOD on HOST with a fresh hash of PARAMS keys plus `session' = SESSION."
@@ -502,23 +718,73 @@ if the server's response lacks a session id."
 ;; ---------------------------------------------------------------------------
 ;; RPC surface.
 
+(defvar angelia-client--idempotent-methods)   ; defined below
+
+(defvar angelia-client--generation 0
+  "Counts events that may have changed remote files.
+Answers cached under an older generation are stale.")
+
+(defun angelia-client--note-change ()
+  "Record that remote files may have changed, which invalidates cached answers."
+  (cl-incf angelia-client--generation))
+
+(defun angelia-client--request (conn method params &optional timeout)
+  "Send METHOD with PARAMS over CONN and return the result.
+TIMEOUT is in seconds (default 30).  `jsonrpc-request' is not used on purpose:
+it waits with `catch'/`throw', so a request made while another one is waiting
+can unwind past a reply, or past events that arrived behind it, and lose them.
+
+Signals `angelia-client-connection-lost' or `angelia-client-timeout' when no
+answer came, and a plain `jsonrpc-error' when the server answered with one."
+  (when angelia-client--exiting
+    (signal 'angelia-client-connection-lost (list "Emacs is exiting")))
+  (let* ((proc (angelia-client--conn-process conn))
+         (mutates (not (memq (if (stringp method) (intern method) method)
+                             angelia-client--idempotent-methods)))
+         (state nil) (value nil))
+    (when mutates (angelia-client--note-change))
+    (jsonrpc-async-request
+     (angelia-client--conn-jsonrpc conn) method params
+     :timeout nil
+     :success-fn (lambda (result) (setq value result state 'ok))
+     :error-fn (lambda (err) (setq value err state 'error)))
+    (angelia-client--wait-until
+     (lambda () (or state (not (process-live-p proc))))
+     (or timeout 30) proc)
+    (when mutates (angelia-client--note-change))
+    (cond
+     ((eq state 'ok) value)
+     ((not (process-live-p proc))
+      (signal 'angelia-client-connection-lost
+              (list (format "%s: connection to %s lost"
+                            method (angelia-client--conn-host conn)))))
+     ((null state)
+      (signal 'angelia-client-timeout
+              (list (format "%s on %s: no answer in %s s"
+                            method (angelia-client--conn-host conn)
+                            (or timeout 30)))))
+     (t
+      (signal 'jsonrpc-error
+              `(,(format "%s failed: %s" method (plist-get value :message))
+                (jsonrpc-error-code . ,(plist-get value :code))
+                (jsonrpc-error-message . ,(plist-get value :message))
+                (jsonrpc-error-data . ,(plist-get value :data))))))))
+
 (defun angelia-client--call-once (host method params timeout)
   "Issue one METHOD request to HOST with PARAMS; return the result."
   (let* ((conn (angelia-client-connection host))
-         (id-buf (angelia-client--truncate (format "%S" params) 200)))
+         (id-buf (angelia-client--brief params 200)))
     (angelia-client--log "call %s on %s params=%s" method host id-buf)
     (let ((resp (tempus-measure (format "client call %s on %s" method host)
-                  (jsonrpc-request (angelia-client--conn-jsonrpc conn)
-                                   method params
-                                   :timeout (or timeout 30)))))
+                  (angelia-client--request conn method params timeout))))
       (angelia-client--log "call %s on %s ok result=%s"
-                           method host
-                           (angelia-client--truncate (format "%S" resp) 200))
+                           method host (angelia-client--brief resp 200))
       resp)))
 
 (defconst angelia-client--idempotent-methods
   '(server/ping server/version server/info server/lsp-programs
-    file/read file/exists file/directory-p file/attributes
+    server/path-index
+    file/read file/exists file/directory-p file/attributes file/stat
     file/list-dir file/list-dir-attrs file/completions file/fs-info
     file/symlink-target file/writable-p file/executable-p file/locked-p
     file/search file/watch proc/list-persisted)
@@ -550,6 +816,8 @@ untouched."
       (angelia-client--call-once host method params timeout)
     ((angelia-client-not-connected jsonrpc-error error)
      (if (and angelia-client-auto-reconnect
+              (not angelia-client--exiting)
+              (not (gethash host angelia-client--connecting))
               (not (angelia-client--existing-live-connection host)))
          (progn
            (angelia-client--log
@@ -581,10 +849,10 @@ logged from the wrapping callbacks rather than a body wrap)."
      method params
      :success-fn (lambda (result)
                    (tempus-log-since label t0)
-                   (when success-fn (funcall success-fn result)))
+                   (when success-fn (angelia-client--defer success-fn result)))
      :error-fn (lambda (err)
                  (tempus-log-since label t0)
-                 (when error-fn (funcall error-fn err))))))
+                 (when error-fn (angelia-client--defer error-fn err))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Interactive commands.

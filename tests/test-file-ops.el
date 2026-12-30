@@ -41,10 +41,10 @@
 ;; ---------------------------------------------------------------------------
 
 (ert-deftest test-find-file-remote ()
-  "Opening /@angelia:HOST:/etc/hostname yields a buffer with the file's bytes."
+  "Opening /@angelia:HOST:/etc/hosts yields a buffer with the file's bytes."
   (angelia-tests--file-ops-setup)
   (with-angelia-connection angelia-tests--target-host _conn
-    (let* ((path (angelia-tests--remote "/etc/hostname"))
+    (let* ((path (angelia-tests--remote "/etc/hosts"))
            (buf (find-file-noselect path)))
       (unwind-protect
           (with-current-buffer buf
@@ -99,7 +99,7 @@ empty buffer.  The tilde must be resolved on the remote host."
   "`file-exists-p' is true for existing remote paths and false otherwise."
   (angelia-tests--file-ops-setup)
   (with-angelia-connection angelia-tests--target-host _conn
-    (should (file-exists-p (angelia-tests--remote "/etc/hostname")))
+    (should (file-exists-p (angelia-tests--remote "/etc/hosts")))
     (should-not (file-exists-p (angelia-tests--remote
                                 "/non/existent/path/xyz-12345")))))
 
@@ -263,7 +263,9 @@ reported as a string (not t)."
   (angelia-tests--file-ops-setup)
   (with-angelia-connection angelia-tests--target-host _conn
     (angelia-tests--with-remote-temp-file f "x\n"
-      (let ((url (angelia-tests--remote f)))
+      (let ((url (angelia-tests--remote f))
+            (create-lockfiles t)
+            (angelia-client-files-enable-locks t))
         ;; Unlocked to start.
         (should (null (file-locked-p url)))
         ;; We take the lock -> reported as ours (t).
@@ -274,8 +276,11 @@ reported as a string (not t)."
                              (angelia-client-files--params
                               "path" f "owner" "someone@elsewhere.999"))
         (should (equal (file-locked-p url) "someone@elsewhere.999"))
-        ;; Re-take and release.
-        (lock-file url)
+        ;; Drop ours, then take the lock over from the foreign owner.
+        (unlock-file url)
+        (cl-letf (((symbol-function 'ask-user-about-lock) (lambda (&rest _) t)))
+          (lock-file url))
+        (should (eq t (file-locked-p url)))
         (unlock-file url)
         (should (null (file-locked-p url)))))))
 

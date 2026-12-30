@@ -1,7 +1,7 @@
 EMACS    ?= emacs
 EMACSCMD := $(EMACS) -Q --batch -L lisp -L tests
 
-.PHONY: test test-unit test-transport test-files compare clean
+.PHONY: test test-unit test-transport test-files test-remote compare clean
 
 test:
 	$(EMACSCMD) -l tests/run-all.el --eval '(angelia-tests-run-all)'
@@ -20,6 +20,12 @@ test-transport:
 
 test-files:
 	$(EMACSCMD) -l tests/run-all.el --eval '(angelia-tests-run-layer 2)'
+
+# End-to-end tests on a real host: make test-remote HOST=myhost [DIR=/scratch/me]
+# Everything happens in one new directory under DIR (default /tmp), removed after.
+test-remote:
+	$(if $(HOST),ANGELIA_TEST_HOST=$(HOST)) $(if $(DIR),ANGELIA_TEST_DIR=$(DIR)) \
+	$(EMACSCMD) -l tests/run-all.el --eval '(angelia-tests-run-remote)'
 
 clean:
 	find lisp tests -name '*.elc' -delete
