@@ -68,10 +68,12 @@ server would not be on PATH."
       (let* ((host "someuser@zsh-host")
              (cmd "pylsp")
              (proc (angelia-client-lsp--make-process host cmd))
-             (remote-arg (nth 2 captured)))
+             (remote-arg (car (last captured))))
         (should (eq proc 'dummy-proc))
         (should (equal (nth 0 captured) angelia-client-ssh-program))
-        (should (equal (nth 1 captured) host))
+        (should (equal (car (last captured 2)) host))
+        ;; A dead link is noticed even when the login is not shared.
+        (should (cl-find "ServerAliveInterval" captured :test #'string-prefix-p))
         ;; The remote command is exactly login-wrap's output...
         (should (equal remote-arg (angelia-client--login-wrap host cmd)))
         ;; ...which on a zsh host sources ~/.zprofile and execs bash, and never

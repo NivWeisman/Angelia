@@ -380,18 +380,22 @@ taking over somebody else's lock, like Emacs does for local files."
 (add-hook 'angelia-client-before-exit-functions
           #'angelia-client-files--release-locks)
 
-(defun angelia-client-files--file-newer-than (host remote other)
-  "Implement `file-newer-than-file-p': is REMOTE on HOST newer than OTHER?
-OTHER is the second argument (any file name).  t when REMOTE exists and OTHER
-is older or absent; nil when REMOTE is absent."
-  (let* ((a (angelia-client-files--file-attributes host remote))
-         (other-parsed (angelia-client-files--parse other))
-         (b (and other-parsed
-                 (angelia-client-files--file-attributes
-                  (car other-parsed) (cdr other-parsed)))))
-    (cond ((null a) nil)
-          ((null b) t)
-          (t (time-less-p (nth 5 b) (nth 5 a))))))
+(defun angelia-client-files--file-newer-than (file other)
+  "Implement `file-newer-than-file-p' where FILE, OTHER or both are remote."
+  (let ((mtime (lambda (name)
+                 (nth 5 (let ((parsed (angelia-client-files--parse name)))
+                          (if parsed
+                              (angelia-client-files--file-attributes
+                               (car parsed) (cdr parsed))
+                            (file-attributes name)))))))
+    (if (and delete-auto-save-files
+             (angelia-client-files--auto-save-file-p file))
+        ;; Saving deletes the auto-save file, so one that exists holds edits that
+        ;; were never saved.  The two clocks may disagree on which is newer.
+        (file-exists-p file)
+      (let ((a (funcall mtime file))
+            (b (funcall mtime other)))
+        (and a (or (null b) (time-less-p b a)))))))
 
 (defun angelia-client-files--system-info (host remote)
   "Implement `file-system-info': return (TOTAL FREE AVAIL) bytes or nil."
@@ -438,10 +442,13 @@ LIMIT, when non-nil, stops after that many bytes."
            ("chunk" (push (base64-decode-string (plist-get p :data)) chunks))
            ("error" (setq failed (or (plist-get p :message) "remote read error")))))
        (lambda (_p) (setq ended t)))
-      (angelia-client--await-session
-       conn (lambda () ended) angelia-client-files--io-timeout
-       (format "file/read %s" remote)
-       (lambda () (angelia-client-close-session host session))))
+      (unwind-protect
+          (angelia-client--await-session
+           conn (lambda () ended) angelia-client-files--io-timeout
+           (format "file/read %s" remote)
+           (lambda () (angelia-client-close-session host session)))
+        ;; A server that keeps running must not go on with this read later.
+        (unless ended (angelia-client-deregister-session conn session))))
     (when failed (error "file/read: %s" failed))
     (angelia-client-files--with-local-io
       (let ((coding-system-for-write 'no-conversion)
@@ -497,10 +504,46 @@ Emacs itself then inserts, so decoding, REPLACE and markers behave as usual."
   (setq buffer-file-name filename)
   (set-buffer-modified-p nil)
   (angelia-client-files--set-modtime (nth 5 attrs))
-  ;; Backups and auto-saves would each be a blocking upload.
+  ;; A backup would be a blocking upload.  Auto-saves stay local, see below.
   (setq-local backup-inhibited t)
-  (setq-local create-lockfiles angelia-client-files-enable-locks)
-  (auto-save-mode -1))
+  (setq-local create-lockfiles angelia-client-files-enable-locks))
+
+;; Auto-save.  Unsaved edits go to a local directory, so that they neither cost
+;; a round trip nor depend on the link.
+
+(defcustom angelia-client-files-auto-save-directory
+  (locate-user-emacs-file "angelia-auto-save/")
+  "Local directory for the auto-save files of remote buffers.
+Emacs offers `recover-this-file' when it finds unsaved edits there.  nil leaves
+the place to Emacs, which puts them into its temporary directory; many systems
+empty that when they restart."
+  :type '(choice directory (const :tag "Emacs's default" nil))
+  :group 'angelia)
+
+(defun angelia-client-files--auto-save-name ()
+  "Implement `make-auto-save-file-name' for the current buffer's remote file."
+  (let* ((dir (file-name-as-directory
+               (expand-file-name angelia-client-files-auto-save-directory)))
+         (escaped (replace-regexp-in-string
+                   "/" "!" (replace-regexp-in-string "!" "!!" buffer-file-name t t)
+                   t t)))
+    (unless (file-directory-p dir)
+      (with-file-modes #o700 (make-directory dir t)))
+    ;; Most file systems limit a name to 255 bytes.
+    (when (> (string-bytes escaped) 200)
+      (setq escaped (concat (secure-hash 'sha1 escaped) "!"
+                            (file-name-nondirectory buffer-file-name)))
+      (when (> (string-bytes escaped) 200)
+        (setq escaped (substring escaped 0 40))))
+    (expand-file-name (concat "#" escaped "#") dir)))
+
+(defun angelia-client-files--auto-save-file-p (name)
+  "Return non-nil when NAME is one of our local auto-save files."
+  (and angelia-client-files-auto-save-directory
+       (not (angelia-client-files--parse name))
+       (string-prefix-p (file-name-as-directory
+                         (expand-file-name angelia-client-files-auto-save-directory))
+                        (expand-file-name name))))
 
 (defun angelia-client-files--file-local-copy (host remote filename)
   "Implement `file-local-copy' for REMOTE on HOST, visited as FILENAME.
@@ -606,7 +649,13 @@ applies the buffer's encoding, line endings and format; its bytes are uploaded."
       (when (or (eq visit t) (stringp visit))
         (setq buffer-file-name (if (stringp visit) visit filename))
         (set-buffer-modified-p nil)
-        (angelia-client-files--set-modtime (nth 5 attrs)))
+        (angelia-client-files--set-modtime (nth 5 attrs))
+        ;; Emacs would keep one it did not write itself, such as after a
+        ;; recovery, and `angelia-client-files--file-newer-than' trusts them.
+        (when (and delete-auto-save-files angelia-client-files-auto-save-directory
+                   (angelia-client-files--parse buffer-file-name))
+          (let ((auto (angelia-client-files--auto-save-name)))
+            (when (file-exists-p auto) (delete-file auto)))))
       (when (and (or (null visit) (eq visit t) (stringp visit))
                  (not noninteractive))
         (message "Wrote %s" (if (stringp visit) visit filename)))
@@ -727,7 +776,7 @@ one; `exec-path', which every search starts with, fetches it."
 
 (defun angelia-client-files--make-process (host remote-dir args)
   "Implement `make-process' for REMOTE-DIR on HOST; ARGS is its keyword plist.
-Runs the command over a separate ssh, so the caller gets a real process whose
+Runs the command over an ssh session of its own, so the caller gets a real process whose
 status, input and signals work.  This is what lsp-mode's own clients use."
   (let* ((quote-arg (lambda (s)
                       (replace-regexp-in-string
@@ -741,8 +790,8 @@ status, input and signals work.  This is what lsp-mode's own clients use."
          (default-directory temporary-file-directory)
          (args (copy-sequence args)))
     (setq args (plist-put args :command
-                          (list angelia-client-ssh-program host
-                                (angelia-client--login-wrap-any
+                          (angelia-client--ssh-argv
+                           host (angelia-client--login-wrap-any
                                  host (format "cd %s && exec %s" dir command)))))
     (setq args (plist-put args :connection-type 'pipe))
     (setq args (plist-put args :file-handler nil))
@@ -1026,7 +1075,7 @@ Auto-connect on first file-handler use is what makes `C-x C-f
 `M-x angelia-client-connect' separately."
   (unless (angelia-client--existing-live-connection host)
     (angelia-client--log "file-handler auto-connect to %s" host)
-    (angelia-client-connect host)))
+    (angelia-client--ready host)))
 
 (defun angelia-client-files--handler (operation &rest args)
   "Dispatch OPERATION on ARGS for Angelia (`/@angelia:HOST:/...') paths.
@@ -1066,6 +1115,10 @@ Unrecognized operations fall through to the default handler chain."
     (angelia-client-files--rm-watch (nth 0 args)))
    ((eq operation 'file-notify-valid-p)
     (angelia-client-files--valid-watch-p (nth 0 args)))
+   ((and (eq operation 'make-auto-save-file-name)
+         angelia-client-files-auto-save-directory
+         buffer-file-name)
+    (angelia-client-files--auto-save-name))
    (t
   (let* ((first-path (cl-find-if (lambda (a)
                                    (and (stringp a)
@@ -1162,7 +1215,7 @@ Unrecognized operations fall through to the default handler chain."
              (equal (angelia-client-files--normalize-remote remote)
                     (angelia-client-files--normalize-remote (cdr other))))))
      ((eq operation 'file-newer-than-file-p)
-      (angelia-client-files--file-newer-than host remote (nth 1 args)))
+      (angelia-client-files--file-newer-than (nth 0 args) (nth 1 args)))
      ((eq operation 'access-file)
       ;; Signal like the local primitive when the file is not accessible.
       (unless (angelia-client-files--stat-p host remote :readable 'fresh)

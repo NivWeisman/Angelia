@@ -4,7 +4,7 @@
 ;; Provides eglot and lsp-mode integration so that language servers running
 ;; on a remote host can serve buffers visiting `/@angelia:HOST:/path' files.
 ;;
-;; Each language server is a direct SSH stdio subprocess:
+;; Each language server is a direct SSH stdio subprocess, over HOST's shared login:
 ;;   ssh HOST <login-wrapped lsp-command>
 ;; The remote command is built with `angelia-client--login-wrap' -- the same
 ;; wrapper Angelia uses for the server launch and every `ssh-run' -- so the
@@ -89,8 +89,8 @@ must contain no single quotes (a csh login-wrap constraint)."
             args
             (list
              :name            (format "angelia-lsp<%s>" host)
-             :command         (list angelia-client-ssh-program host
-                                    (angelia-client--login-wrap host lsp-command))
+             :command         (angelia-client--ssh-argv
+                               host (angelia-client--login-wrap host lsp-command))
              :connection-type 'pipe
              :coding          'binary
              :noquery         t)))))
