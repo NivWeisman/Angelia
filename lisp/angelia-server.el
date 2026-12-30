@@ -56,6 +56,9 @@ persistence backends.  Populated lazily by
 in the file (e.g. `server/info') can reference it without a byte-compile
 warning.")
 
+(defvar angelia-server--source-file (or load-file-name buffer-file-name)
+  "This file, for starting a detached server from it.")
+
 (define-error 'angelia-server-protocol-error "Angelia server protocol error")
 
 ;; ---------------------------------------------------------------------------
@@ -145,6 +148,139 @@ as a JSON-RPC -32603 error)."
   (remhash name angelia-server--methods))
 
 ;; ---------------------------------------------------------------------------
+;; Detached server: sending.
+;;
+;; Normally the server ends with its ssh connection.  When the client asks for a
+;; server that survives a lost link, the process behind ssh is only a relay to a
+;; detached server on a local socket; see `angelia-server-relay-main'.  One
+;; client is attached to that server at a time, or none.
+;;
+;; Events are numbered and kept until the client has confirmed them, so that
+;; those it missed can be sent again when it comes back.
+
+(defconst angelia-server--event-window (* 4 1024 1024)
+  "Bytes of events that may be under way to the client unconfirmed.")
+
+(defconst angelia-server--event-limit (* 8 1024 1024)
+  "Bytes of kept events at which the processes that produce them are stopped.")
+
+(defvar angelia-server--detached nil "Non-nil in a detached server.")
+(defvar angelia-server--client nil "The attached client's socket process, if any.")
+(defvar angelia-server--client-active nil
+  "Non-nil when events may be sent.  Not before a returning client told what it has.")
+(defvar angelia-server--reply-to nil
+  "The client whose request is being handled; its reply is for nobody else.")
+(defvar angelia-server--last-input nil
+  "Time a client last sent something or left; nil before the first one came.")
+
+(defvar angelia-server--event-seq 0 "Number of the latest event.")
+(defvar angelia-server--events nil "Unconfirmed events (SEQ . FRAME), oldest first.")
+(defvar angelia-server--events-tail nil "Last cons of `angelia-server--events'.")
+(defvar angelia-server--events-unsent nil
+  "The part of `angelia-server--events' not sent to the present client yet.")
+(defvar angelia-server--event-bytes 0 "Size of all frames in `angelia-server--events'.")
+(defvar angelia-server--event-unsent-bytes 0 "Size of those not sent yet.")
+(defvar angelia-server--pumping nil "Non-nil while events are being sent.")
+(defvar angelia-server--paused nil "Sessions whose processes are stopped.")
+
+(defun angelia-server--send-to-client (client bytes)
+  "Send BYTES to CLIENT unless it has left or was replaced."
+  (if (and client (eq client angelia-server--client) (process-live-p client))
+      (condition-case err
+          (process-send-string client bytes)
+        (error (angelia-server--log "send failed: %s" (error-message-string err))))
+    (angelia-server--log "client is gone; dropped %d bytes" (length bytes))))
+
+(defun angelia-server--keep-event (session params)
+  "Number the event PARAMS of SESSION, keep it, and send it when possible."
+  (if (and (>= angelia-server--event-bytes angelia-server--event-limit)
+           (equal (gethash "kind" params) "fsevent"))
+      ;; Nothing can hold back a file watch.
+      (angelia-server--log "too many events kept; dropped one of %s" session)
+    (puthash "seq" (cl-incf angelia-server--event-seq) params)
+    (let* ((env (make-hash-table :test #'equal))
+           (body (progn (puthash "jsonrpc" "2.0" env)
+                        (puthash "method" "session/event" env)
+                        (puthash "params" params env)
+                        (encode-coding-string (json-serialize env) 'utf-8 t)))
+           (frame (concat (encode-coding-string
+                           (format "Content-Length: %d\r\n\r\n" (length body))
+                           'utf-8 t)
+                          body))
+           (cell (list (cons angelia-server--event-seq frame))))
+      (angelia-server--log "event: %s" (angelia-server--truncate body 500))
+      (if angelia-server--events
+          (setcdr angelia-server--events-tail cell)
+        (setq angelia-server--events cell))
+      (setq angelia-server--events-tail cell)
+      (unless angelia-server--events-unsent
+        (setq angelia-server--events-unsent cell))
+      (cl-incf angelia-server--event-bytes (length frame))
+      (cl-incf angelia-server--event-unsent-bytes (length frame)))
+    (when (>= angelia-server--event-bytes angelia-server--event-limit)
+      (angelia-server--pause-session session))
+    (angelia-server--pump-events)))
+
+(defun angelia-server--pump-events ()
+  "Send kept events to the client as far as the window allows."
+  (unless angelia-server--pumping       ; sending may wait and run timers
+    (let ((angelia-server--pumping t))
+      (while (and angelia-server--events-unsent
+                  angelia-server--client-active
+                  (process-live-p angelia-server--client)
+                  (< (- angelia-server--event-bytes angelia-server--event-unsent-bytes)
+                     angelia-server--event-window))
+        (let ((frame (cdr (pop angelia-server--events-unsent))))
+          (cl-decf angelia-server--event-unsent-bytes (length frame))
+          (angelia-server--send-to-client angelia-server--client frame))))))
+
+(defun angelia-server--confirm-events (seq)
+  "Forget the events up to number SEQ, which the client has."
+  (while (and angelia-server--events
+              (<= (caar angelia-server--events) seq))
+    (when (eq angelia-server--events angelia-server--events-unsent)
+      (pop angelia-server--events-unsent)
+      (cl-decf angelia-server--event-unsent-bytes
+               (length (cdar angelia-server--events))))
+    (cl-decf angelia-server--event-bytes (length (cdr (pop angelia-server--events)))))
+  (when (and angelia-server--paused
+             (< angelia-server--event-bytes (/ angelia-server--event-limit 2)))
+    (mapc #'angelia-server--resume-session
+          (prog1 angelia-server--paused (setq angelia-server--paused nil)))))
+
+(defun angelia-server--session-processes (session)
+  "Return the live processes that produce the output of SESSION."
+  (let ((state (gethash session angelia-server--sessions)))
+    (cl-remove-if-not (lambda (p) (and p (process-live-p p)))
+                      (list (plist-get state :process)
+                            (plist-get state :stderr-pipe)))))
+
+(defun angelia-server--pause-session (session)
+  "Stop reading the output of SESSION, and stop the process itself.
+Emacs would throw away the rest of the output if the process ended meanwhile."
+  (when-let ((procs (and (not (member session angelia-server--paused))
+                         (angelia-server--session-processes session))))
+    (angelia-server--log "pause: session=%s" session)
+    (push session angelia-server--paused)
+    (dolist (p procs)
+      (process-put p 'angelia-filter (process-filter p))
+      (when (process-id p) (signal-process (process-id p) 'SIGSTOP))
+      (set-process-filter p t))))
+
+(defun angelia-server--resume-session (session)
+  "Undo `angelia-server--pause-session' for SESSION."
+  (angelia-server--log "resume: session=%s" session)
+  (dolist (p (angelia-server--session-processes session))
+    (when-let ((filter (process-get p 'angelia-filter)))
+      (set-process-filter p filter)
+      (when (process-id p) (signal-process (process-id p) 'SIGCONT)))))
+
+(defun angelia-server--held-back-p ()
+  "Return non-nil when a stream should wait for the client to catch up."
+  (and angelia-server--detached
+       (>= angelia-server--event-bytes angelia-server--event-window)))
+
+;; ---------------------------------------------------------------------------
 ;; Content-Length framing.
 
 (defun angelia-server--frame-bytes (buf)
@@ -169,7 +305,8 @@ section that lacks a Content-Length line."
   "Serialize PAYLOAD (hash-table or alist) and write it framed to stdout.
 PAYLOAD must be a value `json-serialize' accepts.  After writing the bytes,
 `send-string-to-terminal' calls `fflush(stdout)' so the local client never
-hangs waiting on a buffered response."
+hangs waiting on a buffered response.  A detached server writes to its client's
+socket instead; see `angelia-server-relay-main'."
   (let* ((body (json-serialize payload))
          (body-bytes (encode-coding-string body 'utf-8 t))
          (header-bytes (encode-coding-string
@@ -177,7 +314,9 @@ hangs waiting on a buffered response."
                         'utf-8 t))
          (frame (concat header-bytes body-bytes)))
     (angelia-server--log "stdout: %s" (angelia-server--truncate body 500))
-    (send-string-to-terminal frame)
+    (if angelia-server--detached
+        (angelia-server--send-to-client angelia-server--reply-to frame)
+      (send-string-to-terminal frame))
     (angelia-server--log "flushed %d bytes" (length frame))))
 
 ;; ---------------------------------------------------------------------------
@@ -243,7 +382,9 @@ the notification params (e.g. {data: STR-base64} for chunk events)."
     (puthash "kind" kind params)
     (when (hash-table-p payload)
       (maphash (lambda (k v) (puthash k v params)) payload))
-    (angelia-server--send-notification conn "session/event" params)))
+    (if angelia-server--detached
+        (angelia-server--keep-event session params)
+      (angelia-server--send-notification conn "session/event" params))))
 
 (defun angelia-server--cleanup-session (state)
   "Run kind-specific resource cleanup for STATE.
@@ -348,13 +489,16 @@ CONN is the connection context, passed verbatim to every handler."
 
 (defun angelia-server--make-filter (conn)
   "Return a process filter that consumes stdin bytes for CONN."
-  (lambda (_proc output)
+  (lambda (proc output)
     (angelia-server--log "stdin: %s" (angelia-server--truncate output 500))
     (setq angelia-server--inbuf (concat angelia-server--inbuf output))
     (let (extracted)
       (condition-case err
-          (while (setq extracted
-                       (angelia-server--frame-bytes angelia-server--inbuf))
+          ;; A handler may wait, and another client take over meanwhile.
+          (while (and (or (not angelia-server--detached)
+                          (eq proc angelia-server--client))
+                      (setq extracted
+                            (angelia-server--frame-bytes angelia-server--inbuf)))
             (setq angelia-server--inbuf (cdr extracted))
             (condition-case parse-err
                 (let ((parsed (json-parse-string
@@ -456,6 +600,7 @@ Returns {path: [DIR...], dirs: {DIR: [NAME...]}}."
                                                 angelia-server--start-time))))
                0)
              h)
+    (puthash "persistent" (if angelia-server--detached t :false) h)
     (puthash "available_backends"
              (vconcat (mapcar #'car angelia-server--proc-backends))
              h)
@@ -707,8 +852,12 @@ events for a session it has not yet registered a callback for."
                ;; session between chunks (session/close): stop streaming.
                (when (gethash session angelia-server--sessions)
                  (condition-case err
-                     (if (>= offset size)
-                         (angelia-server--end-session conn session)
+                     (cond
+                      ((>= offset size)
+                       (angelia-server--end-session conn session))
+                      ((angelia-server--held-back-p)
+                       (run-at-time 0.02 nil #'step))
+                      (t
                        (let* ((end (min size (+ offset chunk-size)))
                               (bytes (with-temp-buffer
                                        (set-buffer-multibyte nil)
@@ -726,7 +875,7 @@ events for a session it has not yet registered a callback for."
                          ;; requests (notably a cancelling session/close)
                          ;; interleave with a large read instead of being
                          ;; starved until the whole file has streamed.
-                         (run-at-time 0 nil #'step)))
+                         (run-at-time 0 nil #'step))))
                    (error
                     (angelia-server--log-error err)
                     (let ((p (make-hash-table :test #'equal)))
@@ -1943,8 +2092,10 @@ and other non-Linux hosts), then falls back to /proc/PID/fd/0 on Linux."
   "Return non-nil while a file is being streamed to the client.
 Every chunk re-arms a timer, and a timer does not end the wait of the main loop:
 at its normal interval, a large read would stall 0.1 s between chunks."
-  (cl-loop for state being the hash-values of angelia-server--sessions
-           thereis (eq (plist-get state :kind) 'file-read)))
+  (and
+   (not (angelia-server--held-back-p))
+   (cl-loop for state being the hash-values of angelia-server--sessions
+            thereis (eq (plist-get state :kind) 'file-read))))
 
 (defun angelia-server--read-notifications ()
   "Deliver pending file-notify events to their callbacks.
@@ -1956,12 +2107,8 @@ so such builds poll; see `angelia-server--file-watch'."
                       thereis (plist-get state :descriptor)))
     (while (read-event nil nil 0.001))))
 
-(defun angelia-server-main ()
-  "Entry point invoked from `emacs --batch -l server.el -f angelia-server-main'.
-Spawns a `cat' subprocess reading our stdin (via ANGELIA_STDIN_FIFO on macOS,
-/proc/PID/fd/0 on Linux) so we can drive an async event loop with
-`accept-process-output'.  Returns when stdin closes or `angelia-server--quit-flag'
-is set."
+(defun angelia-server--init ()
+  "Set up what every kind of server needs."
   (setq create-lockfiles nil            ; lock files of our own uploads are noise
         read-process-output-max (* 1024 1024) ; the default is 4 KB per read
         angelia-server--start-time (current-time)
@@ -1977,7 +2124,15 @@ is set."
                        emacs-version
                        (or (system-name) "?")
                        tempus-debug
-                       angelia-server--response-delay-ms)
+                       angelia-server--response-delay-ms))
+
+(defun angelia-server-main ()
+  "Entry point invoked from `emacs --batch -l server.el -f angelia-server-main'.
+Spawns a `cat' subprocess reading our stdin (via ANGELIA_STDIN_FIFO on macOS,
+/proc/PID/fd/0 on Linux) so we can drive an async event loop with
+`accept-process-output'.  Returns when stdin closes or `angelia-server--quit-flag'
+is set."
+  (angelia-server--init)
   (let* ((conn (angelia-server--conn-create))
          (proc (make-process
                 :name "angelia-stdin"
@@ -1996,6 +2151,207 @@ is set."
       (when (process-live-p proc)
         (delete-process proc))
       (angelia-server--log "shutdown"))))
+
+;; ---------------------------------------------------------------------------
+;; Detached server: processes.
+;;
+;; ssh starts `angelia-server-relay-main', which copies bytes between ssh and
+;; the socket of the server named by ANGELIA_SERVER_ID.  It starts that server if
+;; the client is new, and exits with status 98 if a returning client's server is
+;; gone (ANGELIA_REJOIN).  The server ends on `server/shutdown', or when no
+;; client has been there for ANGELIA_IDLE_SECONDS.
+
+(defun angelia-server--socket-dir ()
+  "Return the directory for sockets and logs, private to this user.
+Not in the home directory: the path of a socket is limited to about 100 bytes,
+and a home on a network file system may not support sockets."
+  (let ((dir (format "/tmp/angelia-%d" (user-uid))))
+    (unless (file-directory-p dir)
+      (ignore-errors (with-file-modes #o700 (make-directory dir))))
+    ;; Anybody can create it first; what counts is whose it is now.
+    (let ((attrs (file-attributes dir)))
+      (unless (and attrs
+                   (eq t (file-attribute-type attrs))
+                   (eql (user-uid) (file-attribute-user-id attrs))
+                   (string-suffix-p "------" (file-attribute-modes attrs)))
+        (error "%s is not a private directory of this user" dir)))
+    dir))
+
+(defun angelia-server--socket-file ()
+  "Return the socket of the server named by ANGELIA_SERVER_ID."
+  (let ((id (or (getenv "ANGELIA_SERVER_ID") "")))
+    (unless (string-match-p "\\`[0-9a-f]+\\'" id)
+      (error "Bad ANGELIA_SERVER_ID: %S" id))
+    (expand-file-name id (angelia-server--socket-dir))))
+
+(defun angelia-server--spawn-detached (socket)
+  "Start the server for SOCKET so that it outlives this process and ssh.
+Emacs in batch mode would die of SIGPIPE when it writes to a client that has just
+left.  Emacs restores the default for the programs it starts itself."
+  (let ((default-directory "~/"))
+    (call-process "sh" nil 0 nil "-c"
+                  (format "trap '' PIPE; exec %s -Q --batch -l %s -f angelia-server-detached-main </dev/null >/dev/null 2>>%s"
+                          (shell-quote-argument
+                           (expand-file-name invocation-name invocation-directory))
+                          (shell-quote-argument angelia-server--source-file)
+                          (shell-quote-argument (concat socket ".log"))))))
+
+(defun angelia-server--connect-socket (socket)
+  "Connect to the server listening on SOCKET, or return nil."
+  (condition-case nil
+      (make-network-process :name "angelia-relay" :family 'local :service socket
+                            :coding 'binary :noquery t
+                            :filter (lambda (_p bytes) (send-string-to-terminal bytes)))
+    (file-error nil)))
+
+(defun angelia-server-relay-main ()
+  "Connect ssh with the detached server that ANGELIA_SERVER_ID names."
+  (setq read-process-output-max (* 1024 1024))
+  (let* ((socket (angelia-server--socket-file))
+         (deadline (+ (float-time) 10))
+         (server (angelia-server--connect-socket socket))
+         input)
+    (unless server
+      (when (getenv "ANGELIA_REJOIN")
+        (angelia-server--log "relay: no server at %s" socket)
+        (kill-emacs 98))
+      (angelia-server--spawn-detached socket)
+      (while (not (or (setq server (angelia-server--connect-socket socket))
+                      (> (float-time) deadline)))
+        (sleep-for 0.02)))
+    (unless server
+      (angelia-server--log "relay: the detached server did not start:\n%s"
+                           (with-temp-buffer
+                             (ignore-errors
+                               (insert-file-contents (concat socket ".log")))
+                             (buffer-string)))
+      (kill-emacs 1))
+    (angelia-server--log "relay: pid=%d; the server's log is %s.log on this host"
+                         (emacs-pid) socket)
+    (setq input (make-process
+                 :name "angelia-stdin"
+                 :command (list "cat" (angelia-server--stdin-path))
+                 :coding 'binary
+                 :connection-type 'pipe
+                 :noquery t
+                 :sentinel #'ignore
+                 :filter (lambda (_p bytes)
+                           (ignore-errors (process-send-string server bytes)))))
+    (while (and (process-live-p input) (process-live-p server))
+      (accept-process-output nil 1))
+    (angelia-server--log "relay: end")))
+
+(defun angelia-server--attach (client)
+  "Make CLIENT, a new connection to our socket, the one we serve."
+  (let ((old angelia-server--client))
+    (setq angelia-server--client-active (null angelia-server--last-input)
+          angelia-server--client client
+          angelia-server--last-input (float-time)
+          angelia-server--inbuf (unibyte-string))
+    (angelia-server--log "attached%s" (if old "; replaces the previous client" ""))
+    (when (and old (process-live-p old)) (delete-process old))))
+
+(defun angelia-server--client-sentinel (proc event)
+  "Note that PROC, a client, has left, as EVENT says."
+  (when (and (eq proc angelia-server--client) (not (process-live-p proc)))
+    (angelia-server--log "detached: %s" (string-trim event))
+    (setq angelia-server--client nil
+          angelia-server--client-active nil
+          angelia-server--last-input (float-time))))
+
+(defun angelia-server--builtin-session-ack (_conn params)
+  "Forget the events up to PARAMS->seq, which have arrived."
+  (angelia-server--confirm-events (gethash "seq" params))
+  (angelia-server--pump-events)
+  t)
+
+(defun angelia-server--builtin-rejoin (_conn params)
+  "Continue with a client that has come back.
+PARAMS->seq is the last event it has, and PARAMS->sessions are the sessions it
+knows; others were opened by requests whose answer it never got."
+  (let ((known (append (gethash "sessions" params) nil)))
+    (dolist (session (hash-table-keys angelia-server--sessions))
+      (unless (member session known)
+        (angelia-server--log "rejoin: ending unknown session %s" session)
+        (let ((state (gethash session angelia-server--sessions)))
+          ;; First, so that the sentinels of its processes have nothing to end.
+          (remhash session angelia-server--sessions)
+          (angelia-server--cleanup-session state)))))
+  (setq angelia-server--events-unsent angelia-server--events
+        angelia-server--event-unsent-bytes angelia-server--event-bytes)
+  (angelia-server--confirm-events (gethash "seq" params))
+  (let ((client angelia-server--reply-to))
+    (run-at-time 0 nil (lambda ()       ; after the reply
+                         (when (eq client angelia-server--client)
+                           (setq angelia-server--client-active t)
+                           (angelia-server--pump-events)))))
+  t)
+
+(defun angelia-server--builtin-shutdown (_conn _params)
+  "End this server once the reply is out."
+  (setq angelia-server--quit-flag t))
+
+(defun angelia-server--trim-logs (log)
+  "Keep LOG small and remove what servers that crashed left behind."
+  (when (> (or (file-attribute-size (file-attributes log)) 0) (* 5 1024 1024))
+    (write-region "" nil log nil 'silent)) ; we append, so this is safe
+  (dolist (file (ignore-errors
+                  (directory-files (file-name-directory log) t "\\`[0-9a-f]+\\.log\\'")))
+    (when (time-less-p (* 7 24 3600)
+                       (time-since (file-attribute-modification-time
+                                    (file-attributes file))))
+      (ignore-errors (delete-file file))
+      (ignore-errors (delete-file (file-name-sans-extension file))))))
+
+(defun angelia-server-detached-main ()
+  "Serve one client after the other on the socket named by ANGELIA_SERVER_ID."
+  (angelia-server--init)
+  (setq angelia-server--detached t
+        angelia-server--last-input nil)
+  (angelia-server-register-method "session/ack" #'angelia-server--builtin-session-ack)
+  (angelia-server-register-method "server/rejoin" #'angelia-server--builtin-rejoin)
+  (angelia-server-register-method "server/shutdown" #'angelia-server--builtin-shutdown)
+  (let* ((socket (angelia-server--socket-file))
+         (log (concat socket ".log"))
+         (idle (max 1 (string-to-number (or (getenv "ANGELIA_IDLE_SECONDS") "600"))))
+         (started (float-time))
+         (next-trim 0)
+         (dispatch (angelia-server--make-filter (angelia-server--conn-create)))
+         (listener (make-network-process
+                    :name "angelia-listener" :server t :family 'local
+                    :service socket :coding 'binary :noquery t
+                    :log (lambda (_server client _msg) (angelia-server--attach client))
+                    :sentinel #'angelia-server--client-sentinel
+                    :filter (lambda (proc bytes)
+                              (when (eq proc angelia-server--client)
+                                (setq angelia-server--last-input (float-time))
+                                (let ((angelia-server--reply-to proc))
+                                  (funcall dispatch proc bytes)))))))
+    ;; Programs started from here must not think that they are the server.
+    (dolist (v '("ANGELIA_SERVER_ID" "ANGELIA_REJOIN" "ANGELIA_STDIN_FIFO"
+                 "ANGELIA_IDLE_SECONDS"))
+      (setenv v nil))
+    (unwind-protect
+        (while (not (or angelia-server--quit-flag
+                        ;; A dead link can look alive from here.  A client that
+                        ;; is there says something every minute.
+                        (and (> (- (float-time) (or angelia-server--last-input started))
+                                (if angelia-server--client (max 300 (* 6 idle)) idle))
+                             (progn (angelia-server--log "idle for too long") t))))
+          (accept-process-output nil (if (angelia-server--streaming-p) 0.001 0.1))
+          (angelia-server--read-notifications)
+          (when (> (float-time) next-trim)
+            (setq next-trim (+ (float-time) 60))
+            (angelia-server--trim-logs log)))
+      (angelia-server--log "shutdown")
+      (setq angelia-server--client-active nil)
+      (maphash (lambda (_id state) (angelia-server--cleanup-session state))
+               (copy-hash-table angelia-server--sessions))
+      (when (process-live-p listener) (delete-process listener))
+      (when (and angelia-server--client (process-live-p angelia-server--client))
+        (delete-process angelia-server--client))
+      (ignore-errors (delete-file socket))
+      (ignore-errors (delete-file log)))))
 
 (provide 'angelia-server)
 ;;; angelia-server.el ends here

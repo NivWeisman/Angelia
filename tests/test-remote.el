@@ -179,7 +179,9 @@ inner request is still waiting for its own."
             (should-error (file-attributes url))
             (should-error (verify-visited-file-modtime buf))
             (should-error (revert-buffer t t))
-            (should (equal "precious\n" (buffer-string)))))))))
+            (should (equal "precious\n" (buffer-string))))
+          ;; Automatic attempts pause for a few seconds; this one does not.
+          (angelia-client-connect angelia-tests--remote-host))))))
 
 ;; ---------------------------------------------------------------------------
 ;; File contents.

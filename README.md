@@ -4,13 +4,13 @@ A split-client Emacs Remote-SSH package, in the spirit of VS Code's Remote-SSH.
 
 - **Local Emacs** owns the UI, buffers, and editing.
 - **Remote Emacs** (`emacs --batch`) owns file I/O, directory listing, and command execution on the remote host.
-- They talk **JSON-RPC 2.0** with LSP-style `Content-Length` framing over a single **SSH stdio pipe** — no TCP ports, no daemon, no TRAMP.
+- They talk **JSON-RPC 2.0** with LSP-style `Content-Length` framing over a single **SSH stdio pipe** — no TCP ports, no TRAMP.
 
 ## Prerequisites
 
 - Emacs **27 or later**, both locally and on every remote host (29.3+ recommended).
 - **OpenSSH** client locally, OpenSSH server on every remote host.
-- Passwordless `ssh <host>` (key-based auth, jump hosts, custom ports, `~/.ssh/config` aliases all work — they're handed straight to `ssh`).
+- `ssh <host>` works in a terminal (key-based auth, passwords, jump hosts, custom ports, `~/.ssh/config` aliases all work — they're handed straight to `ssh`). With a password, Emacs asks once per login.
 
 ## Install
 
@@ -48,17 +48,47 @@ always ask the server. Remote edit locks are off by default; see
 
 ## Resilience
 
-Connections carry ssh keepalive (`ServerAliveInterval`/`CountMax`) so a dead
-link is noticed instead of hanging on a half-open socket. When a connection
-drops unexpectedly, Angelia reconnects transparently — the next request
-re-establishes the link, and a background retry with exponential backoff runs in
-parallel — then re-registers any live `file-notify` watches against the fresh
-connection. One safety gate: a request that was already *in flight* when the
-link died may have executed on the server, so after the reconnect it is
-re-issued automatically only if it is side-effect-free; a mutation (delete,
-rename, write-finish, …) surfaces as an error instead of being risked twice. An explicit `M-x angelia-client-disconnect` is never auto-reconnected.
-Tunables: `angelia-client-auto-reconnect`, `angelia-client-keepalive-interval`,
-`angelia-client-reconnect-max-attempts`.
+**One login per host.** The server, language servers and other processes on a
+host share one ssh login, which each Emacs keeps for itself. If your ssh
+configuration already shares connections (`ControlMaster`), that one is used.
+Turn it off with `angelia-client-share-ssh`.
+
+**Lost links.** Angelia checks that a host still answers while you use it. When
+it is silent for `angelia-client-silence-limit` seconds (5), or the connection
+breaks, one request waits up to `angelia-client-recovery-wait` seconds (3) for it
+to come back, and all others fail at once with an error, never with "no such
+file". The mode line says so, you can go on editing, and Angelia reconnects in
+the background. After `angelia-client-reconnect-max-attempts` (5) failures it
+waits for the next time you use the host. `M-x angelia-client-reconnect` tries
+right away; it is also needed when the login wants a password.
+
+A request that was under way when the link died is repeated only if it changes
+nothing. Others, such as delete or rename, report an error, because they may have
+been carried out already. File watches are opened again. Processes and terminals
+end with the connection, unless the server keeps running:
+
+**A server that keeps running (off by default).** With
+
+```elisp
+(setq angelia-client-persistent-server t)
+```
+
+the server on the host survives a lost link. After reconnecting, terminals,
+processes and watches go on where they were, and output from the time in between
+arrives. Takes effect on the next `M-x angelia-client-reconnect`, which starts a
+fresh server; `M-x angelia-client-server-info` shows `persistent=yes`. The server
+ends when you disconnect or leave Emacs, or
+`angelia-client-persistent-server-idle-minutes` (10) after the link was lost.
+Language servers still end with the link. It listens on a socket in
+`/tmp/angelia-UID/` that only you can open, next to its log. A host that ends all
+your processes at logout (systemd's `KillUserProcesses=yes`) ends this one, too.
+
+**Several at once.** Any number of Emacs instances can use a host at the same
+time, each with its own login and server, and one Emacs can use several hosts.
+
+**Auto-save.** Unsaved edits of remote files go to a local directory,
+`angelia-client-files-auto-save-directory`, so they need no connection. After a
+crash, visit the file and use `M-x recover-this-file`.
 
 ## Server-side config
 
@@ -103,6 +133,7 @@ Angelia path; capped by `angelia-client-files-search-max`.
 | `M-x angelia-grep`                   | Stream `rg`/`grep` results from the remote host into a `grep-mode` buffer. |
 | `M-x angelia-client-load-server-config` | Deploy and load `angelia-server-config-file` into the remote server. |
 | `M-x angelia-client-disconnect`      | Tear down a connection. |
+| `M-x angelia-client-reconnect`       | Connect again now; ssh may ask for a password. |
 | `M-x angelia-client-send-ping`       | Round-trip ping; reports milliseconds. |
 | `M-x angelia-client-server-info`     | Show remote Emacs version, server hash, PID, uptime. |
 | `M-x angelia-client-show-debug-log`  | Switch to `*angelia-client-debug*`. |
@@ -111,14 +142,15 @@ Angelia path; capped by `angelia-client-files-search-max`.
 ## Tests
 
 ```sh
-make test            # all three layers
+make test            # all layers
 make test-unit       # Layer 0 — server unit tests, no SSH
 make test-transport  # Layer 1 — SSH localhost lifecycle, ping, deploy
 make test-files      # Layer 2 — find-file, dired, large file
+make test-resilience # Layer 3 — lost links, persistent server, parallel use
 make test-remote HOST=myhost   # end-to-end on a real host, in one new directory
 ```
 
-Layers 1 and 2 require working passwordless `ssh localhost`.
+Layers 1 to 3 require working passwordless `ssh localhost`.
 
 ## Status
 

@@ -479,8 +479,11 @@ string and delete the pipe (so `process-status' flips to closed and
                             (process-put proc 'angelia-exit-code
                                          (and (integerp code) code))
                             (process-put proc 'angelia-signal sig)
+                            ;; Or the sentinel would run twice.
+                            (set-process-sentinel proc #'ignore)
                             (when (process-live-p proc)
                               (ignore-errors (delete-process proc)))
+                            (set-process-sentinel proc s)
                             (when s
                               (let ((event
                                      (cond ((and sig (not (eq sig :null)))

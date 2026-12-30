@@ -37,9 +37,9 @@
   (ert-run-tests-batch-and-exit))
 
 (defun angelia-tests-run-layer (layer)
-  "Run only the tests for LAYER (0, 1, or 2) and exit.
+  "Run only the tests for LAYER (0 to 3) and exit.
 Layer 2 covers all SSH-localhost integration tests: file ops + PTY procs
-+ (eventually) persistence."
++ persistence.  Layer 3 covers lost links, shared logins and parallel use."
   (angelia-tests--load-file "test-helpers.el")
   (pcase layer
     (0 (angelia-tests--load-file "test-tempus.el")
@@ -61,6 +61,7 @@ Layer 2 covers all SSH-localhost integration tests: file ops + PTY procs
        (angelia-tests--load-file "test-lsp.el")
        (angelia-tests--load-file "test-lsp-mode.el")
        (angelia-tests--load-file "test-remote.el"))
+    (3 (angelia-tests--load-file "test-resilience.el"))
     (_ (error "Unknown test layer: %S" layer)))
   (ert-run-tests-batch-and-exit))
 

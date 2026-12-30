@@ -188,6 +188,8 @@ before the remote bash receives the command.  Use this instead of
 ;; but our scripts are bash-specific, so the default shell must first source its
 ;; own login files and then hand off to bash -- see `angelia-client--login-wrap'.
 
+(declare-function angelia-client--ssh-argv "angelia-client-ssh" (host command))
+
 (defvar angelia-client--remote-shell-family (make-hash-table :test #'equal)
   "Cache of HOST -> remote default-shell family symbol (`csh' or `sh').")
 
@@ -208,11 +210,11 @@ captures stderr to a temp file so we can read it back as a string."
     (unwind-protect
         (with-temp-buffer
           (set-buffer-multibyte nil)
-          (let ((exit (call-process-region
-                       (or stdin "") nil
-                       angelia-client-ssh-program nil
-                       (list (current-buffer) stderr-file) nil
-                       host command)))
+          (let ((exit (let ((argv (angelia-client--ssh-argv host command)))
+                        (apply #'call-process-region
+                               (or stdin "") nil (car argv) nil
+                               (list (current-buffer) stderr-file) nil
+                               (cdr argv)))))
             (let ((stdout (buffer-string))
                   (stderr (with-temp-buffer
                             (set-buffer-multibyte nil)
@@ -418,5 +420,7 @@ and only reports back when the file is missing or stale."
       (angelia-client--upload-server host))
     angelia-client--remote-server-path))
 
+;; Last, because it builds on this file.
 (provide 'angelia-client-deploy)
+(require 'angelia-client-ssh)
 ;;; angelia-client-deploy.el ends here
