@@ -663,4 +663,37 @@ listener (here a throwaway Emacs server process) stands in for the master."
       (should-not (angelia-server--dtach-socket-alive-p
                    (expand-file-name "never-existed.sock" dir))))))
 
+(ert-deftest test-server-usable-term ()
+  "tmux and screen never see a missing or `dumb' TERM; a real one is kept."
+  (dolist (case '(("TERM=dumb" . "xterm-256color") ("TERM=" . "xterm-256color")
+                  ("TERM" . "xterm-256color") ("TERM=foot" . "foot")))
+    (let ((process-environment (cons (car case) process-environment)))
+      (should (equal (cdr case)
+                     (with-output-to-string
+                       (call-process "sh" nil standard-output nil "-c"
+                                     (concat angelia-server--usable-term
+                                             "printf %s \"$TERM\""))))))))
+
+(ert-deftest test-server-poll-directory ()
+  "Hosts whose batch Emacs cannot deliver file events are polled instead."
+  (angelia-tests-with-temp-dir dir
+    (angelia-tests-write-file (expand-file-name "old" dir) "1")
+    (angelia-tests-write-file (expand-file-name "gone" dir) "1")
+    (let* ((angelia-server--poll-interval 0.05)
+           (events '())
+           (timer (angelia-server--poll-directory
+                   dir (lambda (e)
+                         (push (cons (nth 1 e) (file-name-nondirectory (nth 2 e)))
+                               events)))))
+      (unwind-protect
+          (progn
+            (angelia-tests-write-file (expand-file-name "old" dir) "longer")
+            (angelia-tests-write-file (expand-file-name "new" dir) "1")
+            (delete-file (expand-file-name "gone" dir))
+            (with-timeout (3) (while (< (length events) 3) (sleep-for 0.05)))
+            (should (member '(changed . "old") events))
+            (should (member '(created . "new") events))
+            (should (member '(deleted . "gone") events)))
+        (cancel-timer timer)))))
+
 ;;; test-server-unit.el ends here

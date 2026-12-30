@@ -106,4 +106,27 @@ invariant instead of trusting callers (e.g. user-supplied LSP commands)."
   (dolist (family '(sh csh zsh))
     (should-error (angelia-client-tests--wrap-for family "echo 'hi'"))))
 
+(ert-deftest test-client-login-wrap-any-real-shells ()
+  "Before the shell family is known, the command decides it on the remote side.
+Runs the wrapped command the way sshd would, under each installed shell, and
+checks that the shell's own login file was loaded."
+  (let ((angelia-client--remote-shell-family (make-hash-table :test #'equal)))
+    (angelia-tests-with-temp-dir home
+      (dolist (f '((".zprofile" . "export MARK=zsh; echo noise\n")
+                   (".login" . "setenv MARK csh; echo noise\n")
+                   (".bash_profile" . "export MARK=sh\n")))
+        (angelia-tests-write-file (expand-file-name (car f) home) (cdr f)))
+      (dolist (case '(("bash" . "sh") ("zsh" . "zsh") ("tcsh" . "csh")))
+        (when-let ((shell (executable-find (car case))))
+          (let ((process-environment
+                 (append (list (concat "HOME=" home) (concat "SHELL=" shell))
+                         process-environment)))
+            (with-temp-buffer
+              (should (equal 0 (call-process
+                                shell nil t nil "-c"
+                                (angelia-client--login-wrap-any
+                                 "h" "echo \"$MARK ${ANGELIA_CMD-unset} $((1+1))\""))))
+              (should (equal (concat (cdr case) " unset 2\n")
+                             (buffer-string))))))))))
+
 ;;; test-client-deploy.el ends here

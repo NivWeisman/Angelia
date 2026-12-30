@@ -10,6 +10,7 @@
 ;;   make test-unit       -> emacs ... -l run-all.el --eval '(angelia-tests-run-layer 0)'
 ;;   make test-transport  -> emacs ... -l run-all.el --eval '(angelia-tests-run-layer 1)'
 ;;   make test-files      -> emacs ... -l run-all.el --eval '(angelia-tests-run-layer 2)'
+;;   make test-remote     -> emacs ... -l run-all.el --eval '(angelia-tests-run-remote)'
 
 (require 'ert)
 
@@ -57,8 +58,19 @@ Layer 2 covers all SSH-localhost integration tests: file ops + PTY procs
        (angelia-tests--load-file "test-config.el")
        (angelia-tests--load-file "test-persistence.el")
        (angelia-tests--load-file "test-term.el")
-       (angelia-tests--load-file "test-lsp.el"))
+       (angelia-tests--load-file "test-lsp.el")
+       (angelia-tests--load-file "test-lsp-mode.el")
+       (angelia-tests--load-file "test-remote.el"))
     (_ (error "Unknown test layer: %S" layer)))
+  (ert-run-tests-batch-and-exit))
+
+(defun angelia-tests-run-remote ()
+  "Run test-remote.el against $ANGELIA_TEST_HOST, inside $ANGELIA_TEST_DIR."
+  (unless (getenv "ANGELIA_TEST_HOST")
+    (message "usage: make test-remote HOST=myhost [DIR=/dir/on/myhost]")
+    (kill-emacs 2))
+  (angelia-tests--load-file "test-helpers.el")
+  (angelia-tests--load-file "test-remote.el")
   (ert-run-tests-batch-and-exit))
 
 ;;; run-all.el ends here

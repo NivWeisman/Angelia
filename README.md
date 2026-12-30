@@ -37,8 +37,14 @@ Angelia records each visited file's real remote mtime, so `save-buffer` warns
 before clobbering a file that changed underneath you instead of silently
 overwriting it. `file-notify-add-watch` is implemented over a remote
 `file/watch` session (the server watches the real path and streams change
-events), so `auto-revert-mode` and log-tailing work on `/@angelia:` buffers
-wherever the remote host delivers file-notification events.
+events), so `auto-revert-mode` and log-tailing work on `/@angelia:` buffers. On
+hosts whose batch Emacs cannot deliver file events (builds without D-Bus
+support), the server polls watched directories every 2 seconds instead.
+
+Answers about a file's status are reused for `angelia-client-files-cache-seconds`
+(3 by default) unless something changed meanwhile. Checks that protect your data
+always ask the server. Remote edit locks are off by default; see
+`angelia-client-files-enable-locks`.
 
 ## Resilience
 
@@ -109,6 +115,7 @@ make test            # all three layers
 make test-unit       # Layer 0 — server unit tests, no SSH
 make test-transport  # Layer 1 — SSH localhost lifecycle, ping, deploy
 make test-files      # Layer 2 — find-file, dired, large file
+make test-remote HOST=myhost   # end-to-end on a real host, in one new directory
 ```
 
 Layers 1 and 2 require working passwordless `ssh localhost`.

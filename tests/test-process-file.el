@@ -86,7 +86,7 @@
       (let* ((count (* 1024 1024))
              (exit (process-file
                     "sh" nil t nil
-                    "-c" (format "head -c %d /dev/urandom | base64 -w0" count))))
+                    "-c" (format "head -c %d /dev/urandom | base64" count))))
         (should (eq exit 0))
         ;; base64 of N bytes is roughly 4*ceil(N/3); fine to just check length
         ;; is well over the chunk size to exercise multiple stdout chunks.

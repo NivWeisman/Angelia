@@ -44,32 +44,56 @@
   "Convert /@angelia:HOST:/remote/path to file:///remote/path.
 Returns nil when PATH is not an Angelia path (callers should fall through)."
   (when-let ((pair (angelia-client-files--parse path)))
-    (concat "file://" (cdr pair))))
+    (let ((remote (cdr pair))
+          (home (plist-get (gethash (car pair) angelia-client--host-info) :home)))
+      ;; A language server cannot expand `~'.
+      (when (and home (string-match-p "\\`~\\(/\\|\\'\\)" remote))
+        (setq remote (concat home (substring remote 1))))
+      (concat "file://"
+              (replace-regexp-in-string
+               "[^A-Za-z0-9/._~-]"
+               (lambda (c) (mapconcat (lambda (b) (format "%%%02X" b))
+                                      (encode-coding-string c 'utf-8) ""))
+               remote t t)))))
 
 (defun angelia-client-lsp--uri-to-path (host uri)
   "Convert a file:///remote/path URI to /@angelia:HOST:/remote/path.
 Returns nil when URI does not start with \"file://\" (callers should fall through)."
   (when (string-prefix-p "file://" uri)
-    ;; Drop "file://" (7 chars) to get "/remote/path".
-    (angelia-client-files--make-path host (substring uri 7))))
+    ;; Drop "file://" (7 chars) to get "/remote/path", then undo %XX escapes.
+    (angelia-client-files--make-path
+     host
+     (decode-coding-string
+      (replace-regexp-in-string
+       "%[0-9A-Fa-f][0-9A-Fa-f]"
+       (lambda (m) (unibyte-string (string-to-number (substring m 1) 16)))
+       (encode-coding-string (substring uri 7) 'utf-8) t t)
+      'utf-8))))
 
 ;; ---------------------------------------------------------------------------
 ;; Process spawning.
 
-(defun angelia-client-lsp--make-process (host lsp-command)
+(defun angelia-client-lsp--make-process (host lsp-command &rest args)
   "Spawn LSP-COMMAND on HOST via SSH and return the live process object.
+ARGS are further `make-process' keywords and take precedence.
 The remote command is built with `angelia-client--login-wrap', so HOST's own
 login shell loads its login environment (PATH, etc.) before exec-ing the
 language server -- the same path Angelia uses everywhere else.  LSP-COMMAND
 must contain no single quotes (a csh login-wrap constraint)."
   (angelia-client--log "lsp: spawn host=%s cmd=%s" host lsp-command)
-  (make-process
-   :name            (format "angelia-lsp<%s>" host)
-   :command         (list angelia-client-ssh-program host
-                          (angelia-client--login-wrap host lsp-command))
-   :connection-type 'pipe
-   :coding          'binary
-   :noquery         t))
+  ;; ssh is a local program: from a remote `default-directory' Emacs would ask
+  ;; the file handler where to run it.
+  (let ((default-directory temporary-file-directory))
+    (apply #'make-process
+           (append
+            args
+            (list
+             :name            (format "angelia-lsp<%s>" host)
+             :command         (list angelia-client-ssh-program host
+                                    (angelia-client--login-wrap host lsp-command))
+             :connection-type 'pipe
+             :coding          'binary
+             :noquery         t)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Per-host process registry.
@@ -126,9 +150,9 @@ A sentinel is attached that removes PROC from the registry when it exits."
   ;; URI advice — `:around' wrappers that are no-ops for non-Angelia paths,
   ;; so they are safe to install globally.
 
-  (defun angelia-client-lsp--eglot-path-to-uri (orig path)
+  (defun angelia-client-lsp--eglot-path-to-uri (orig path &rest args)
     "Advice for `eglot--path-to-uri': translate /@angelia: paths to file:// URIs."
-    (or (angelia-client-lsp--path-to-uri path) (funcall orig path)))
+    (or (angelia-client-lsp--path-to-uri path) (apply orig path args)))
 
   (defun angelia-client-lsp--eglot-uri-to-path (orig uri)
     "Advice for `eglot--uri-to-path': restore /@angelia: prefix for file:// URIs."
@@ -141,8 +165,13 @@ A sentinel is attached that removes PROC from the registry when it exits."
            (result (and host (angelia-client-lsp--uri-to-path host uri))))
       (or result (funcall orig uri))))
 
-  (advice-add 'eglot--path-to-uri :around #'angelia-client-lsp--eglot-path-to-uri)
-  (advice-add 'eglot--uri-to-path :around #'angelia-client-lsp--eglot-uri-to-path)
+  ;; Emacs 30 renamed both functions.
+  (dolist (fn '(eglot--path-to-uri eglot-path-to-uri))
+    (when (fboundp fn)
+      (advice-add fn :around #'angelia-client-lsp--eglot-path-to-uri)))
+  (dolist (fn '(eglot--uri-to-path eglot-uri-to-path))
+    (when (fboundp fn)
+      (advice-add fn :around #'angelia-client-lsp--eglot-uri-to-path)))
 
   (defun angelia-client-lsp-eglot-setup (host mode lsp-command)
     "Add an `eglot-server-programs' entry for MODE on HOST using LSP-COMMAND.
@@ -160,34 +189,63 @@ when translating file:// URIs back to /@angelia: paths."
 ;; ---------------------------------------------------------------------------
 ;; lsp-mode integration.
 ;;
-;; lsp-mode accepts per-client `:path-to-uri' and `:uri-to-path' closures, so
-;; no global advice is needed.  The connection is an lsp-stdio-connection whose
-;; command is the same SSH invocation used by the eglot path.  lsp-mode manages
-;; the subprocess lifecycle; when the SSH pipe dies the process sentinel fires
-;; and lsp-mode cleans up automatically.
+;; lsp-mode accepts per-client path and URI closures, so those need no advice.
+;; The client is marked remote and brings its own connection: lsp-mode's stdio
+;; connection would start a local ssh "on the remote host" and look for the
+;; server by probing the remote PATH.
 
 (with-eval-after-load 'lsp-mode
+  (defun angelia-client-lsp--same-host-p (orig f1 f2)
+    "Advice for `lsp--files-same-host', which assumes remote means Tramp.
+Compares hosts itself when F1 or F2 is an Angelia path, else calls ORIG."
+    (let ((a (angelia-client-files--parse f1))
+          (b (angelia-client-files--parse f2)))
+      (if (or a b)
+          (and a b (equal (car a) (car b)))
+        (funcall orig f1 f2))))
+
+  (when (fboundp 'lsp--files-same-host)
+    (advice-add 'lsp--files-same-host :around #'angelia-client-lsp--same-host-p))
+
+  (defun angelia-client-lsp--connection (host lsp-command)
+    "Return an lsp-mode connection plist that runs LSP-COMMAND on HOST."
+    (list :connect
+          (lambda (filter sentinel name _environment-fn _workspace)
+            (let* ((name (generate-new-buffer-name name))
+                   (proc (angelia-client-lsp--make-process
+                          host lsp-command
+                          :name name
+                          :buffer (get-buffer-create (format "*%s*" name))
+                          :coding 'no-conversion
+                          :filter filter
+                          :sentinel sentinel
+                          :stderr (get-buffer-create
+                                   (format "*%s::stderr*" name)))))
+              (angelia-client-lsp--register-process host proc)
+              (cons proc proc)))
+          ;; Whether the command exists shows when it starts; probing for it
+          ;; would cost a round trip in every buffer.
+          :test? (lambda () t)))
+
   (defun angelia-client-lsp-lsp-mode-setup (host mode lsp-command)
     "Register an lsp-mode client for MODE on HOST using LSP-COMMAND."
-    (let ((server-id (intern (format "angelia-lsp-%s-%s" host mode))))
-      (lsp-register-client
-       (make-lsp-client
-        :server-id      server-id
-        :new-connection (lsp-stdio-connection
-                         (let ((h host) (c lsp-command))
-                           (lambda ()
-                             (list angelia-client-ssh-program h
-                                   (angelia-client--login-wrap h c)))))
-        :major-modes    (list mode)
-        :priority       10
-        :activation-fn  (let ((h host))
-                          (lambda (file-name _mode)
-                            (string-prefix-p
-                             (format "/@angelia:%s:" h) file-name)))
-        :path-to-uri    #'angelia-client-lsp--path-to-uri
-        :uri-to-path    (let ((h host))
-                          (lambda (uri)
-                            (or (angelia-client-lsp--uri-to-path h uri) uri))))))))
+    (lsp-register-client
+     (make-lsp-client
+      :server-id      (intern (format "angelia-lsp-%s-%s" host mode))
+      :new-connection (angelia-client-lsp--connection host lsp-command)
+      :major-modes    (list mode)
+      :remote?        t
+      :priority       10
+      :activation-fn  (lambda (file-name buffer-mode)
+                        (and file-name
+                             (equal host (car (angelia-client-files--parse file-name)))
+                             (provided-mode-derived-p buffer-mode mode)))
+      :path->uri-fn   (lambda (path)
+                        (or (angelia-client-lsp--path-to-uri path)
+                            (lsp--path-to-uri-1 path)))
+      :uri->path-fn   (lambda (uri)
+                        (or (angelia-client-lsp--uri-to-path host uri)
+                            (lsp--uri-to-path-1 uri)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Top-level configuration variable and helper.
