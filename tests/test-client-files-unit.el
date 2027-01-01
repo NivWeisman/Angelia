@@ -82,6 +82,39 @@ connection row so `--ensure-connection' never dials out (Layer 0)."
                           "x" (format "/@angelia:%s:/srv/data" host)))))
       (remhash host angelia-client--connections))))
 
+(ert-deftest test-client-files-expand-user-emacs-directory-is-local ()
+  "Names in our own `user-emacs-directory' are local, even in a remote buffer.
+Regression: Emacs looked for tree-sitter grammars on the remote host, found
+none, and left remote buffers without highlighting."
+  (let* ((host "emacs-dir-test-host")
+         (remote (format "/@angelia:%s:" host))
+         (home (file-name-as-directory (expand-file-name "~"))))
+    (unwind-protect
+        (progn
+          (puthash host (angelia-client--conn-create :host host)
+                   angelia-client--connections)
+          (dolist (user-emacs-directory
+                   (list "~/.emacs.d/" (concat home ".emacs.d/")))
+            (let ((default-directory (concat remote "/srv/data/")))
+              (should (equal (concat home ".emacs.d/x")
+                             (expand-file-name "~/.emacs.d/x")))
+              (should (equal (concat home ".emacs.d")
+                             (expand-file-name "~/.emacs.d")))
+              ;; The way treesit.c builds the grammar directory.
+              (should (equal (concat home ".emacs.d/tree-sitter")
+                             (expand-file-name "tree-sitter" "~/.emacs.d/")))
+              ;; Everything else under `~' is still the remote home.
+              (dolist (name '("~" "~/" "~/notes.org" "~/.emacs.d-old/x"
+                              "~/.emacs.d/../x" "~bob/.emacs.d/x"))
+                (should (equal (concat remote name) (expand-file-name name))))
+              ;; So is a remote ~/.emacs.d that is named in full.
+              (should (equal (concat remote "~/.emacs.d/x")
+                             (expand-file-name (concat remote "~/.emacs.d/x"))))
+              (should (equal (concat remote "~/.emacs.d/x")
+                             (expand-file-name
+                              "x" (concat remote "~/.emacs.d/")))))))
+      (remhash host angelia-client--connections))))
+
 ;; ---------------------------------------------------------------------------
 ;; ls-style mode string -> integer (backs the `file-modes' operation).
 

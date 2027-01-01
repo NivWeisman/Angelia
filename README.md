@@ -31,6 +31,11 @@ C-x C-f /@angelia:HOST:/absolute/path
 
 `HOST` is whatever you'd pass to `ssh` (`localhost`, `myhost`, `user@host`, an `~/.ssh/config` alias, etc.). `dired` works on `/@angelia:HOST:/some/dir/` as well.
 
+In a remote buffer, `~/...` means the home directory on the remote host. The
+exception is your own `user-emacs-directory` (usually `~/.emacs.d/`), which is
+always the local one, so Emacs finds its tree-sitter grammars and other files.
+To open the remote one, name it in full: `/@angelia:HOST:~/.emacs.d/`.
+
 ## External-change detection & auto-revert
 
 Angelia records each visited file's real remote mtime, so `save-buffer` warns

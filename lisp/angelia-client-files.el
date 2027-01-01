@@ -71,6 +71,22 @@ ours -- resolves it."
           (concat tilde (expand-file-name name base)))
       (expand-file-name name dir-remote))))
 
+;; Emacs and its packages look up their own files through
+;; `user-emacs-directory', usually the unexpanded "~/.emacs.d/", whatever
+;; buffer is current: tree-sitter grammars, for one.  Those files are here,
+;; not on the host the current buffer happens to visit.
+(defun angelia-client-files--local-emacs-file (name)
+  "Return NAME expanded locally if it is in our own `user-emacs-directory'.
+Return nil for any other NAME, and for one that does not start with `~/'."
+  (when (and (string-prefix-p "~/" name)
+             (stringp user-emacs-directory))
+    (let* ((default-directory "/")
+           (file (expand-file-name name))
+           (dir (file-name-as-directory
+                 (expand-file-name user-emacs-directory))))
+      (when (string-prefix-p dir (file-name-as-directory file))
+        file))))
+
 ;; ---------------------------------------------------------------------------
 ;; Hash-table helpers (params always go up as hash-tables).
 
@@ -1376,7 +1392,9 @@ Unrecognized operations fall through to the default handler chain."
           (angelia-client-files--make-path
            (car name-parsed)
            (angelia-client-files--normalize-remote (cdr name-parsed))))
-         ;; `~...' relative to an angelia DIR is home-relative on the
+         ;; Emacs's own files are always local (see the function).
+         ((and dir-parsed (angelia-client-files--local-emacs-file name)))
+         ;; Any other `~...' relative to an angelia DIR is home-relative on the
          ;; REMOTE host: wrap it verbatim (the remote expands the tilde).
          ;; Joining it would run it through the local `expand-file-name',
          ;; which substitutes the LOCAL home directory.
