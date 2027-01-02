@@ -107,11 +107,10 @@ Further requests fail at once until the host is back."
 
 (defcustom angelia-client-persistent-server nil
   "When non-nil, the server keeps running on the host when the link is lost.
-Reconnecting then finds terminals, processes and file watches as they were, with
-what they did meanwhile.  Each Emacs has a server of its own on each host.  It
-ends when Emacs disconnects or exits, or `angelia-client-persistent-server-idle-minutes'
-after the link was lost.  Language servers are not part of it: they still end
-with the link.  Takes effect on the next `angelia-client-reconnect'."
+Reconnecting then finds terminals, processes, language servers and file watches as
+they were, with what they did meanwhile.  Each Emacs has a server of its own on
+each host.  It ends when Emacs disconnects or exits, or
+`angelia-client-persistent-server-idle-minutes' after the link was lost.  Takes effect on the next `angelia-client-reconnect'."
   :type 'boolean
   :group 'angelia)
 
@@ -126,6 +125,9 @@ with the link.  Takes effect on the next `angelia-client-reconnect'."
 dropped connection comes back.  Runs on the initial connect too (a no-op when
 the host has no prior state), but not when we rejoined a server that kept
 running; see `angelia-client-persistent-server'.")
+
+(defvar angelia-client-rejoin-functions nil
+  "Functions called with HOST after returning to a server that kept running.")
 
 (defvar angelia-client--links)          ; see "Trouble with a host"
 
@@ -266,6 +268,8 @@ says that the server must be running already; the script exits with 98 if not."
             ;; exec 3<&0 saves SSH stdin before bash nullifies it for background
             ;; jobs.  <&3 in the cat invocation is an explicit redirect that
             ;; overrides the implicit /dev/null of async commands.
+            ;; When the link dies while Emacs writes, it must still get to clean up.
+            "trap \"\" PIPE; "
             "exec 3<&0; f=$(mktemp -u) && mkfifo -m 0600 \"$f\" && "
             ;; `cat' must not outlive Emacs: sshd keeps the session open while a
             ;; process still holds its stderr, and we would not learn of the end.
@@ -635,7 +639,8 @@ any input is read, and mistake that for silence."
       (when (angelia-client--conn-silent conn)
         (setf (angelia-client--conn-silent conn) nil)
         (angelia-client--cancel-attempt host)
-        (angelia-client--set-link-state host nil)))
+        (angelia-client--set-link-state host nil)
+        (run-hook-with-args 'angelia-client-rejoin-functions host)))
      ((angelia-client--conn-silent conn))
      (probed
       ;; Count the checks, too: time also passes while Emacs reads no input.
@@ -680,10 +685,30 @@ non-nil when the server is the one PRIOR was connected to."
       '(:events-buffer-config (:size 0))
     '(:events-buffer-scrollback-size 0)))
 
+(defvar jsonrpc--in-process-filter)     ; gone in Emacs 30
+
+(defun angelia-client--filter (filter proc string)
+  "Call FILTER, jsonrpc's process filter, with STRING, which came from PROC.
+In Emacs 28 and 29 it does nothing while it is running for any connection.  When
+eglot handles a message and asks for a remote file meanwhile, the answer would
+never be read.  Only calls for the same connection may not overlap."
+  (process-put proc 'angelia-input
+               (nconc (process-get proc 'angelia-input) (list string)))
+  (unless (process-get proc 'angelia-reading)
+    (process-put proc 'angelia-reading t)
+    (unwind-protect
+        (let ((jsonrpc--in-process-filter nil)
+              input)
+          (while (setq input (process-get proc 'angelia-input))
+            (process-put proc 'angelia-input (cdr input))
+            (funcall filter proc (car input))))
+      (process-put proc 'angelia-reading nil))))
+
 (defun angelia-client--open-conn (host &optional server-id rejoin)
   "Start ssh for the server on HOST and return the connection, unverified.
 SERVER-ID and REJOIN are as for `angelia-client--server-command'."
   (let* ((read-process-output-max angelia-client--read-size)
+         (process-adaptive-read-buffering nil) ; or each short answer waits
          (stderr-buf (angelia-client--make-stderr-buffer host))
          (cmd (angelia-client--ssh-argv
                host (angelia-client--login-wrap-any
@@ -724,8 +749,10 @@ SERVER-ID and REJOIN are as for `angelia-client--server-command'."
            ;; We keep our own, clipped log.  jsonrpc's pretty-prints
            ;; every message in full, file contents included.
            (angelia-client--no-events-args)))
-    (add-function :before (process-filter proc)
-                  (lambda (&rest _) (angelia-client--note-input conn)))
+    (add-function :around (process-filter proc)
+                  (lambda (filter p string)
+                    (angelia-client--note-input conn)
+                    (angelia-client--filter filter p string)))
     conn))
 
 (defun angelia-client--step (attempt)
@@ -991,6 +1018,7 @@ not know: requests that were under way when the link failed opened those."
     (setf (angelia-client--conn-early conn) nil)
     (when (and prior (not rejoined))
       (angelia-client--end-lost-sessions prior))
+    (when rejoined (run-hook-with-args 'angelia-client-rejoin-functions host))
     ;; Let dependents (e.g. file-notify watch re-registration) react to a fresh
     ;; server.  One that we rejoined still has everything.  This variable is a
     ;; public extension point, so errors are contained per function: a broken
@@ -1079,6 +1107,10 @@ Also ends a server that would outlive the connection."
             (error (angelia-client--log-error "disconnect/jsonrpc-shutdown" err)))
           (angelia-client--close-conn conn)
           (remhash host angelia-client--connections))
+      ;; While there is trouble with the host, they belong to the lost connection.
+      (let* ((link (gethash host angelia-client--links))
+             (last (or conn (and link (angelia-client--link-prior link)))))
+        (when last (angelia-client--end-lost-sessions last)))
       (angelia-client--forget-master host)
       (remhash host angelia-client--disconnecting)
       ;; Not through `--set-link-state', which would say the host is back.
@@ -1325,6 +1357,19 @@ the pending queues."
     (angelia-client--prune-session-table closed)
     (puthash session (current-time) closed)))
 
+(defun angelia-client--follow (conn)
+  "Return the connection on which the sessions of the lost CONN go on, or nil.
+Waits for the host as any other request does."
+  (when (and angelia-client-auto-reconnect (not angelia-client--exiting))
+    (let* ((host (angelia-client--conn-host conn))
+           (new (ignore-errors (angelia-client--ready host)
+                               (angelia-client-connection host)))
+           (id (angelia-client--conn-server-id conn)))
+      (and new
+           (or (eq new conn)            ; was only silent for a while
+               (and id (equal id (angelia-client--conn-server-id new))))
+           new))))
+
 (cl-defun angelia-client-open-session (host method params on-event
                                             &key on-end timeout)
   "Call METHOD on HOST with PARAMS and treat its result.session as a session id.
@@ -1343,22 +1388,27 @@ if the server's response lacks a session id."
                          host session method)
     session))
 
-(defun angelia-client--await-session (conn pred timeout what &optional on-timeout)
+(defun angelia-client--await-session (conn pred timeout what
+                                           &optional on-timeout no-follow)
   "Wait until PRED holds for a stream on CONN; signal if it cannot any more.
 WHAT names the operation in errors.  After TIMEOUT seconds ON-TIMEOUT is called
-and `angelia-client-timeout' signalled.  A dropped connection is reported at
-once: its events will never come."
-  (let ((proc (angelia-client--conn-process conn)))
-    (unless (angelia-client--conn-asked conn)
-      (setf (angelia-client--conn-asked conn) (float-time)))
-    (unless (angelia-client--wait-until
-             (lambda () (or (funcall pred) (not (angelia-client--conn-usable-p conn))))
-             timeout proc)
-      (when on-timeout (funcall on-timeout))
-      (signal 'angelia-client-timeout (list (concat what ": timed out"))))
-    (unless (funcall pred)
-      (signal 'angelia-client-connection-lost
-              (list (concat what ": connection lost"))))))
+and `angelia-client-timeout' signalled.  When the connection is lost, go on if the
+host comes back soon and its server kept running, unless NO-FOLLOW; otherwise
+report it at once, because the events will never come."
+  (let ((deadline (+ (float-time) timeout))
+        done)
+    (while (not done)
+      (unless (angelia-client--conn-asked conn)
+        (setf (angelia-client--conn-asked conn) (float-time)))
+      (unless (angelia-client--wait-until
+               (lambda () (or (funcall pred) (not (angelia-client--conn-usable-p conn))))
+               (- deadline (float-time)) (angelia-client--conn-process conn))
+        (when on-timeout (funcall on-timeout))
+        (signal 'angelia-client-timeout (list (concat what ": timed out"))))
+      (or (setq done (funcall pred))
+          (setq conn (and (not no-follow) (angelia-client--follow conn)))
+          (signal 'angelia-client-connection-lost
+                  (list (concat what ": connection lost")))))))
 
 (defun angelia-client-send-to-session (host session method params &optional timeout)
   "Call METHOD on HOST with a fresh hash of PARAMS keys plus `session' = SESSION."
@@ -1396,6 +1446,20 @@ Answers cached under an older generation are stale.")
   "Record that remote files may have changed, which invalidates cached answers."
   (cl-incf angelia-client--generation))
 
+(defun angelia-client--send (conn method params success-fn error-fn)
+  "Send METHOD with PARAMS over CONN, for SUCCESS-FN or ERROR-FN to get the reply.
+Signal `angelia-client-connection-lost' if the connection is gone."
+  (condition-case err
+      (jsonrpc-async-request (angelia-client--conn-jsonrpc conn) method params
+                             :timeout nil
+                             :success-fn success-fn :error-fn error-fn)
+    (error
+     (if (process-live-p (angelia-client--conn-process conn))
+         (signal (car err) (cdr err))
+       (signal 'angelia-client-connection-lost
+               (list (format "%s: connection to %s lost"
+                             method (angelia-client--conn-host conn))))))))
+
 (defun angelia-client--request (conn method params &optional timeout)
   "Send METHOD with PARAMS over CONN and return the result.
 TIMEOUT is in seconds (default 30).  `jsonrpc-request' is not used on purpose:
@@ -1414,11 +1478,10 @@ answer came, and a plain `jsonrpc-error' when the server answered with one."
     (when mutates (angelia-client--note-change))
     (unless (angelia-client--conn-asked conn)
       (setf (angelia-client--conn-asked conn) (float-time)))
-    (jsonrpc-async-request
-     (angelia-client--conn-jsonrpc conn) method params
-     :timeout nil
-     :success-fn (lambda (result) (setq value result state 'ok))
-     :error-fn (lambda (err) (setq value err state 'error)))
+    (angelia-client--send
+     conn method params
+     (lambda (result) (setq value result state 'ok))
+     (lambda (err) (setq value err state 'error)))
     (angelia-client--wait-until
      (lambda () (or state (not (angelia-client--conn-usable-p conn))))
      (or timeout 30) proc)
@@ -1458,21 +1521,45 @@ answer came, and a plain `jsonrpc-error' when the server answered with one."
 
 (defconst angelia-client--idempotent-methods
   '(server/ping server/version server/info server/lsp-programs
-    server/path-index
+    server/path-index server/outcome
     file/read file/exists file/directory-p file/attributes file/stat
     file/list-dir file/list-dir-attrs file/completions file/fs-info
     file/symlink-target file/writable-p file/executable-p file/locked-p
     file/search file/watch proc/list-persisted)
-  "Methods safe to re-issue after a MID-FLIGHT connection drop.
-When the link dies while a request is pending, the request can have
-EXECUTED on the server even though its response never arrived, so only
-side-effect-free reads -- or session openers, whose pre-drop session died
-with the old server anyway -- may be silently replayed.  Mutations
-\(`file/delete', `file/rename', `file/write-finish', ...) would run twice;
-their error is re-signalled and the caller decides.
+  "Methods that may simply be sent again when the link died meanwhile.
+The request can have EXECUTED on the server even though its response never
+arrived, so these are side-effect-free reads, or session openers, whose session
+died with the old server anyway.  For methods that change something, see
+`angelia-client--once-methods'.")
 
-This gate does NOT apply when the connection was already known-dead before
-the call: such a request is sent only once a connection is back.")
+(defconst angelia-client--once-methods
+  '(file/write file/write-finish file/mkdir file/delete file/delete-directory
+    file/copy file/rename file/symlink file/set-modes file/set-times
+    file/lock file/unlock proc/kill-persisted)
+  "Methods that change something, and are sent with a key.
+The server carries out a request with the same key only once and then repeats its
+reply, so these can be sent again, too; see `angelia-server--run'.")
+
+(defvar angelia-client--answered-keys (make-hash-table :test #'equal)
+  "Map HOST to keys the server need not remember any longer.
+Not those of requests sent twice: the first one may still arrive.")
+
+(defun angelia-client--new-key ()
+  "Return a key for a request that must not run twice."
+  (substring (secure-hash 'sha256 (format "%s %s %s %s" (emacs-pid) (system-name)
+                                          (float-time) (random)))
+             0 24))
+
+(defun angelia-client--add-key (host params)
+  "Return a copy of PARAMS, for a request to HOST, that carries a key."
+  (let ((params (if (hash-table-p params) (copy-hash-table params)
+                  (make-hash-table :test #'equal))))
+    (unless (gethash "once" params)
+      (puthash "once" (angelia-client--new-key) params))
+    (when-let ((answered (gethash host angelia-client--answered-keys)))
+      (puthash "forget" (vconcat answered) params)
+      (remhash host angelia-client--answered-keys))
+    params))
 
 (defun angelia-client-call (host method &optional params timeout)
   "Synchronously call METHOD on HOST with PARAMS.  Returns the result.
@@ -1481,28 +1568,57 @@ While a lost connection is being restored this waits
 `angelia-client-recovery-wait' seconds at most, and then signals
 `angelia-client-unreachable' without having sent anything.
 
-A request that was under way when the link died may have run on the server, so
-it is sent again only when METHOD is in `angelia-client--idempotent-methods';
-for others the error is signalled.  So are errors reported by the server."
-  (when angelia-client-auto-reconnect
-    (angelia-client--ready host))
+A request that was under way when the link died may have run on the server.  It is
+sent again if it is in `angelia-client--idempotent-methods', or in
+`angelia-client--once-methods', of which the server runs no request twice.  For
+others the error is signalled, and so are errors reported by the server."
+  (let* ((name (if (stringp method) (intern method) method))
+         (once (memq name angelia-client--once-methods)))
+    (when angelia-client-auto-reconnect
+      (angelia-client--ready host))
+    (when once (setq params (angelia-client--add-key host params)))
+    (condition-case err
+        (prog1 (angelia-client--call-once host method params timeout)
+          (when once
+            (push (gethash "once" params)
+                  (gethash host angelia-client--answered-keys))))
+      (error
+       (when (or (not angelia-client-auto-reconnect)
+                 angelia-client--exiting
+                 (angelia-client--existing-live-connection host))
+         (when (and once (eq (car err) 'jsonrpc-error))
+           (push (gethash "once" params)
+                 (gethash host angelia-client--answered-keys)))
+         (signal (car err) (cdr err)))
+       (angelia-client--log "call %s on %s: connection down (%s)"
+                            method host (error-message-string err))
+       (unless (or once (memq name angelia-client--idempotent-methods))
+         (angelia-client--log "call %s on %s: may have run, not sent again"
+                              method host)
+         (signal (car err) (cdr err)))
+       (condition-case err
+           (angelia-client--ready host)
+         (error
+          (if once
+              (signal (car err)
+                      (list (format "%s; %s may or may not have been carried out"
+                                    (cadr err) method)))
+            (signal (car err) (cdr err)))))
+       (angelia-client--log "call %s on %s: sending again" method host)
+       (angelia-client--call-once host method params timeout)))))
+
+(defun angelia-client--call-again (host fn)
+  "Return what FN returns, calling it twice if the link to HOST dies meanwhile.
+FN must not change anything."
   (condition-case err
-      (angelia-client--call-once host method params timeout)
-    (error
+      (funcall fn)
+    (angelia-client-connection-lost
      (when (or (not angelia-client-auto-reconnect)
                angelia-client--exiting
                (angelia-client--existing-live-connection host))
        (signal (car err) (cdr err)))
-     (angelia-client--log "call %s on %s: connection down (%s)"
-                          method host (error-message-string err))
-     (unless (memq (if (stringp method) (intern method) method)
-                   angelia-client--idempotent-methods)
-       (angelia-client--log
-        "call %s on %s: in-flight at drop and not idempotent, not replayed"
-        method host)
-       (signal (car err) (cdr err)))
      (angelia-client--ready host)
-     (angelia-client--call-once host method params timeout))))
+     (funcall fn))))
 
 (defun angelia-client-async (host method params success-fn &optional error-fn)
   "Asynchronously call METHOD on HOST with PARAMS.
@@ -1567,5 +1683,6 @@ logged from the wrapping callbacks rather than a body wrap)."
 ;; angelia-client-files requires angelia-client, so angelia-client must be in
 ;; `features' before the sub-file is loaded.
 (require 'angelia-client-files)
+(require 'angelia-client-pipe)
 
 ;;; angelia-client.el ends here

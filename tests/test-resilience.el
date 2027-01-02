@@ -383,6 +383,368 @@
       (should-not (file-exists-p (concat files ".log"))))))
 
 ;; ---------------------------------------------------------------------------
+;; Requests cut off by a drop.
+
+(defun angelia-tests--res-cut-at (method when fn)
+  "Call FN and cut the link once, just after METHOD is sent.
+WHEN is `before' to lose the request itself or `after' to lose only its reply."
+  (let* ((cut nil)
+         (spy (lambda (orig conn m params &rest args)
+                (if (or cut (not (eq m method)))
+                    (apply orig conn m params args)
+                  (setq cut t)
+                  (if (eq when 'after)
+                      (progn (apply orig conn m params args)
+                             ;; The server answers, but we do not get to read it.
+                             (call-process "sleep" nil nil nil "0.5")
+                             (angelia-tests--res-drop-unread conn))
+                    (angelia-tests--res-cut)
+                    (sleep-for 0.3)
+                    (apply orig conn m params args))))))
+    (advice-add 'jsonrpc-async-request :around spy)
+    (unwind-protect (funcall fn)
+      (advice-remove 'jsonrpc-async-request spy)
+      (should cut))))
+
+(defun angelia-tests--res-drop-unread (_conn)
+  "Cut the link and throw away what has arrived over it."
+  (let ((proc (angelia-client--conn-process
+               (gethash angelia-tests--res-host angelia-client--connections))))
+    (set-process-filter proc #'ignore)
+    (angelia-tests--res-cut)))
+
+(defun angelia-tests--res-save-cut (persistent method when size)
+  "Save a file of SIZE bytes, losing the link at METHOD as WHEN says."
+  (angelia-tests--res dir
+    (let* ((angelia-client-persistent-server persistent)
+           (file (concat dir "f.txt"))
+           (text (make-string size ?x))
+           (require-final-newline nil) (mode-require-final-newline nil)
+           (make-backup-files nil)
+           buf)
+      (angelia-tests-write-file file "old\n")
+      (setq buf (find-file-noselect (angelia-tests--res-url file)))
+      (unwind-protect
+          (with-current-buffer buf
+            (erase-buffer)
+            (insert text)
+            (angelia-tests--res-cut-at method when (lambda () (save-buffer)))
+            (should-not (buffer-modified-p))
+            (should (verify-visited-file-modtime buf))
+            (should (equal text (angelia-tests-read-file file)))
+            (should (= 0 (hash-table-count angelia-client-files--unsettled)))
+            ;; The next save has nothing to ask about either.
+            (goto-char (point-max))
+            (insert "!")
+            (save-buffer)
+            (should (equal (concat text "!") (angelia-tests-read-file file)))
+            ;; The server that lost its client cleans up after itself.
+            (angelia-tests--res-wait
+             (lambda () (not (directory-files dir nil "angelia-write"))) 5))
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf)))))
+
+(ert-deftest test-resilience-save-request-lost ()
+  "A save goes through although the link dies before the host gets it."
+  (angelia-tests--res-save-cut nil 'file/write 'before 100)
+  (angelia-tests--res-save-cut t 'file/write 'before 100))
+
+(ert-deftest test-resilience-save-reply-lost ()
+  "A save goes through although the link dies before its reply arrives."
+  (angelia-tests--res-save-cut nil 'file/write 'after 100)
+  (angelia-tests--res-save-cut t 'file/write 'after 100))
+
+(ert-deftest test-resilience-large-save-cut ()
+  "So does one in several requests, wherever it is cut."
+  (dolist (persistent '(nil t))
+    (angelia-tests--res-save-cut persistent 'file/write-chunk 'after 1000000)
+    (angelia-tests--res-save-cut persistent 'file/write-finish 'before 1000000)
+    (angelia-tests--res-save-cut persistent 'file/write-finish 'after 1000000)))
+
+(ert-deftest test-resilience-changes-happen-once ()
+  "Requests that cannot be repeated are carried out exactly once."
+  (angelia-tests--res dir
+    (let ((url (angelia-tests--res-url dir)))
+      (dolist (when '(before after))
+        (angelia-tests-write-file (concat dir "log") "a")
+        (should (file-directory-p url))
+        (angelia-tests--res-cut-at
+         'file/write when
+         (lambda () (write-region "b" nil (concat url "log") t 'silent)))
+        (should (equal "ab" (angelia-tests-read-file (concat dir "log"))))
+        (angelia-tests--res-cut-at
+         'file/rename when (lambda () (rename-file (concat url "log") (concat url "new"))))
+        (should (equal "ab" (angelia-tests-read-file (concat dir "new"))))
+        (angelia-tests--res-cut-at
+         'file/delete when (lambda () (delete-file (concat url "new"))))
+        (should-not (file-exists-p (concat dir "new")))
+        ;; An error is repeated as well.
+        (should (eq 'file-already-exists
+                    (car (should-error
+                          (angelia-tests--res-cut-at
+                           'file/mkdir when
+                           (lambda () (make-directory (substring url 0 -1))))))))))))
+
+(ert-deftest test-resilience-save-settled-later ()
+  "A save whose outcome stayed unknown does not look like somebody else's edit."
+  (angelia-tests--res dir
+    (let* ((file (concat dir "f.txt"))
+           (make-backup-files nil)
+           buf)
+      (angelia-tests-write-file file "old\n")
+      (setq buf (find-file-noselect (angelia-tests--res-url file)))
+      (unwind-protect
+          (with-current-buffer buf
+            (insert "1")
+            (cl-letf (((symbol-function 'angelia-client--await-recovery)
+                       (lambda (host _link) (angelia-client--signal-unreachable host))))
+              (angelia-tests--res-cut-at
+               'file/write 'after
+               (lambda () (should-error (save-buffer)
+                                        :type 'angelia-client-unreachable))))
+            (should (buffer-modified-p))
+            (should (equal "1old\n" (angelia-tests-read-file file)))
+            (insert "2")
+            ;; In batch mode a question would signal an error.
+            (save-buffer)
+            (should (equal "12old\n" (angelia-tests-read-file file))))
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf)))))
+
+(ert-deftest test-resilience-persistent-command-goes-on ()
+  "A command that Emacs waits for survives a cut, with what it prints."
+  (angelia-tests--res dir
+    (let ((angelia-client-persistent-server t)
+          (default-directory (angelia-tests--res-url dir)))
+      (angelia-client-connect angelia-tests--res-host)
+      (run-at-time 0.6 nil #'angelia-tests--res-cut)
+      (with-temp-buffer
+        (should (eq 3 (process-file "sh" nil t nil "-c"
+                                    "echo x >>ran; echo 1; sleep 2; echo 2; exit 3")))
+        (should (equal "1\n2\n" (buffer-string))))
+      (should (equal "x\n" (angelia-tests-read-file (concat dir "ran")))))))
+
+;; ---------------------------------------------------------------------------
+;; Processes and language servers of other packages.
+
+(defun angelia-tests--res-run (command &optional input)
+  "Run COMMAND, a list, in `default-directory' with `make-process'.
+Send it INPUT and end of file.  Return (EVENT STATUS EXIT-STATUS STDOUT STDERR)."
+  (let* ((out "") event
+         (err (generate-new-buffer " *err*"))
+         (p (make-process :name "t" :command command :noquery t
+                          :connection-type 'pipe :file-handler t :stderr err
+                          :filter (lambda (_p s) (setq out (concat out s)))
+                          :sentinel (lambda (_p e) (setq event e)))))
+    (when input (process-send-string p input) (process-send-eof p))
+    (angelia-tests--res-wait (lambda () event) 30)
+    (list event (process-status p) (process-exit-status p) out
+          (with-current-buffer err (prog1 (buffer-string) (kill-buffer))))))
+
+(ert-deftest test-resilience-persistent-process-like-local ()
+  "A process that outlives the link behaves like any other."
+  (angelia-tests--res dir
+    (let* ((angelia-client-persistent-server t)
+           (default-directory (angelia-tests--res-url dir))
+           (coding-system-for-read 'utf-8))
+      (angelia-client-connect angelia-tests--res-host)
+      (should (equal (list "finished\n" 'exit 0 (concat (directory-file-name dir) "\n") "")
+                     (angelia-tests--res-run '("pwd"))))
+      (should (equal '("exited abnormally with code 3\n" exit 3 "" "no\n")
+                     (angelia-tests--res-run '("sh" "-c" "echo no >&2; exit 3"))))
+      (should (equal '("terminated\n" signal 15 "" "")
+                     (angelia-tests--res-run '("sh" "-c" "kill -TERM $$"))))
+      (should (equal '("finished\n" exit 0 "a\nb\n" "")
+                     (angelia-tests--res-run '("sort") "b\na\n")))
+      ;; A character that arrives in two pieces.
+      (should (equal "\u20ac"
+                     (nth 3 (angelia-tests--res-run
+                             '("sh" "-c" "printf '\\342\\202'; sleep 0.3; printf '\\254'")))))
+      ;; Killing it here ends it there, before and after end of file.
+      (dolist (eof '(nil t))
+        (let* ((p (make-process :name "t" :command '("sleep" "1000") :noquery t
+                                :connection-type 'pipe :file-handler t))
+               (pid (process-get p 'remote-pid)))
+          (angelia-client--wait-until #'ignore 0.3 nil)
+          (when eof
+            (process-send-eof p)
+            (angelia-client--wait-until #'ignore 0.3 nil)
+            (should (process-live-p p)))
+          (should (angelia-tests--res-pid-live-p pid))
+          (delete-process p)
+          (angelia-tests--res-wait
+           (lambda () (not (angelia-tests--res-pid-live-p pid))) 5)))
+      (should-not (angelia-client--pipes)))))
+
+(ert-deftest test-resilience-persistent-process-input ()
+  "Input sent around several cuts arrives complete, in order and once."
+  (angelia-tests--res dir
+    (let* ((angelia-client-persistent-server t)
+           (default-directory (angelia-tests--res-url dir))
+           (n 0) (expected nil) (out nil) (event nil) p)
+      (angelia-client-connect angelia-tests--res-host)
+      (setq p (make-process :name "t" :command '("cat") :noquery t :coding 'binary
+                            :connection-type 'pipe :file-handler t
+                            :filter (lambda (_p s) (push s out))
+                            :sentinel (lambda (_p e) (setq event e))))
+      (dotimes (round 3)
+        (dotimes (i 60)
+          (let ((s (mapconcat (lambda (_) (format "%d\n" (cl-incf n)))
+                              (make-list 1000 nil) "")))
+            (push s expected)
+            (process-send-string p s)
+            (when (= i 30) (angelia-tests--res-cut))
+            (accept-process-output nil 0.01)))
+        (angelia-tests--res-wait
+         (lambda () (angelia-client--existing-live-connection angelia-tests--res-host))
+         10)
+        (should (process-live-p p))
+        (ignore round))
+      (process-send-eof p)
+      (angelia-tests--res-wait (lambda () event) 20)
+      (should (equal "finished\n" event))
+      (should (equal (apply #'concat (nreverse expected))
+                     (apply #'concat (nreverse out)))))))
+
+(ert-deftest test-resilience-persistent-process-server-gone ()
+  "When the server is gone too, the process ends and its owner hears of it."
+  (angelia-tests--res dir
+    (let* ((angelia-client-persistent-server t)
+           (default-directory (angelia-tests--res-url dir))
+           (pid (angelia-tests--res-server-pid))
+           event
+           (p (make-process :name "t" :command '("sleep" "1000") :noquery t
+                            :connection-type 'pipe :file-handler t
+                            :sentinel (lambda (_p e) (setq event e)))))
+      (angelia-client--wait-until #'ignore 0.3 nil)
+      (signal-process pid 'SIGKILL)
+      (angelia-tests--res-wait (lambda () event) 10)
+      (should (eq 'signal (process-status p)))
+      ;; So does an intentional disconnect.
+      (setq event nil
+            p (make-process :name "t" :command '("sleep" "1000") :noquery t
+                            :connection-type 'pipe :file-handler t
+                            :sentinel (lambda (_p e) (setq event e))))
+      (angelia-client-disconnect angelia-tests--res-host)
+      (angelia-tests--res-wait (lambda () event) 5))))
+
+(ert-deftest test-resilience-split-messages ()
+  "Streams of language server messages are cut at the right places."
+  (let* ((m (lambda (body) (format "Content-Length: %d\r\n\r\n%s" (length body) body)))
+         (a (funcall m "{\"a\":1}")) (b (funcall m "{\"b\":2}"))
+         (state (list 0)))
+    (should (equal (list (cons a "{\"a\":1}") (list (substring b 0 -3)))
+                   (angelia-client--split-messages state (concat a (substring b 0 -3)))))
+    (should (equal (list (list (substring b -3)) (cons a "{\"a\":1}"))
+                   (angelia-client--split-messages state (concat (substring b -3) a))))
+    (should (equal '(("hello")) (angelia-client--split-messages state "hello")))
+    (should-not (car state))
+    (should (equal (list (list a)) (angelia-client--split-messages state a)))))
+
+(declare-function eglot-current-server "eglot")
+(declare-function eglot--managed-mode "eglot")
+(declare-function eglot--signal-textDocument/didChange "eglot")
+(declare-function jsonrpc-running-p "jsonrpc")
+(declare-function jsonrpc-request "jsonrpc")
+(defvar eglot-server-programs)
+(defvar eglot-sync-connect)
+(defvar eglot-autoshutdown)
+
+(defun angelia-tests--res-eglot (persistent fn)
+  "Call FN in a remote buffer with eglot running; PERSISTENT says how."
+  (require 'eglot)
+  (require 'angelia-client-lsp)
+  (angelia-tests--res dir
+    (let* ((angelia-client-persistent-server persistent)
+           (eglot-server-programs nil)
+           (eglot-sync-connect t)
+           (file (concat dir "a.txt"))
+           buf)
+      (angelia-tests-write-file file (encode-coding-string "gr\u00fc\u00df\n" 'utf-8))
+      (angelia-client-lsp-eglot-setup
+       angelia-tests--res-host 'text-mode
+       (format "f=$(mktemp -u); mkfifo $f; exec 3<&0; cat <&3 >$f & ANGELIA_STDIN_FIFO=$f emacs -Q --batch -l %s -l %s -f angelia-server-main"
+               angelia-tests--server-source
+               (expand-file-name "tests/fake-lsp-server.el" angelia-tests--project-root)))
+      (setq buf (find-file-noselect (angelia-tests--res-url file)))
+      (unwind-protect
+          (with-current-buffer buf
+            (text-mode)
+            (apply #'eglot--connect (eglot--guess-contact))
+            (eglot--maybe-activate-editing-mode)
+            (should (eglot-current-server))
+            (funcall fn (eglot-current-server)))
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (when-let ((server (with-current-buffer buf (eglot-current-server))))
+          (ignore-errors (eglot-shutdown server nil 2)))
+        (kill-buffer buf)))))
+
+(defun angelia-tests--res-lsp-state (server)
+  (jsonrpc-request server :fake/state nil :timeout 10))
+
+(ert-deftest test-resilience-eglot-non-ascii ()
+  "A language server's replies may hold any characters."
+  (dolist (persistent '(nil t))
+    (angelia-tests--res-eglot
+     persistent
+     (lambda (server)
+       (dotimes (_ 3)
+         (should (equal "gr\u00fc\u00df\n"
+                        (plist-get (angelia-tests--res-lsp-state server) :text))))))))
+
+(ert-deftest test-resilience-eglot-survives ()
+  "A language server goes on after a cut and knows what was edited meanwhile."
+  (angelia-tests--res-eglot
+   t
+   (lambda (server)
+     (let ((pid (plist-get (angelia-tests--res-lsp-state server) :pid))
+           (angelia-client-auto-reconnect nil))
+       (angelia-tests--res-cut)
+       (sleep-for 0.5)
+       (should (jsonrpc-running-p server))
+       (goto-char (point-min))
+       (insert "\u20ac")
+       (eglot--signal-textDocument/didChange)
+       ;; A question gets an answer at once, although there is no host.
+       (let ((t0 (float-time)))
+         (should-error (angelia-tests--res-lsp-state server) :type 'jsonrpc-error)
+         (should (< (- (float-time) t0) 1)))
+       (insert "!")
+       (eglot--signal-textDocument/didChange)
+       (angelia-client-connect angelia-tests--res-host)
+       (should (eq server (eglot-current-server)))
+       (let ((state (angelia-tests--res-lsp-state server)))
+         (should (= pid (plist-get state :pid)))
+         (should (equal "\u20ac!gr\u00fc\u00df\n" (plist-get state :text))))))))
+
+(ert-deftest test-resilience-eglot-silent-link ()
+  "The same when the link is frozen for a while and then moves again."
+  (angelia-tests--res-eglot
+   t
+   (lambda (server)
+     (let* ((angelia-client-silence-limit 2)
+            (pid (plist-get (angelia-tests--res-lsp-state server) :pid))
+            (host angelia-tests--res-host)
+            (master (angelia-tests--res-master)))
+       (sleep-for 0.3)
+       (signal-process master 'SIGSTOP)
+       (unwind-protect
+           (cl-letf (((symbol-function 'angelia-client--start-master)
+                      (lambda (&rest _) (error "no network"))))
+             (insert "x")
+             (eglot--signal-textDocument/didChange)
+             (angelia-tests--res-wait (lambda () (gethash host angelia-client--links)) 15)
+             (insert "y")
+             (eglot--signal-textDocument/didChange)
+             (signal-process master 'SIGCONT)
+             (angelia-tests--res-wait
+              (lambda () (null (gethash host angelia-client--links))) 15))
+         (when (process-live-p master) (signal-process master 'SIGCONT)))
+       (let ((state (angelia-tests--res-lsp-state server)))
+         (should (= pid (plist-get state :pid)))
+         (should (equal (buffer-string) (plist-get state :text))))))))
+
+;; ---------------------------------------------------------------------------
 ;; Parallel use.
 
 (defun angelia-tests--res-parallel (persistent)

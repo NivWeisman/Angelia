@@ -84,4 +84,58 @@
         (angelia-tests-ensure-no-connections)
         (delete-directory dir t)))))
 
+(ert-deftest test-lsp-mode-survives-a-cut ()
+  "With a server that keeps running, lsp-mode does not notice a lost link."
+  (skip-unless angelia-tests--have-lsp-mode)
+  (angelia-tests-ensure-no-connections)
+  (let* ((angelia-client-persistent-server t)
+         (dir (make-temp-file "angelia-lsp-" t))
+         (lsp-auto-guess-root t)
+         (lsp-session-file (expand-file-name "session" dir))
+         (lsp-enable-file-watchers nil)
+         (lsp-keep-workspace-alive nil)
+         (lsp-debounce-full-sync-notifications nil)
+         (inhibit-message t)
+         (state (lambda () (lsp-request "fake/state" nil)))
+         buf)
+    (angelia-tests-write-file (expand-file-name "a.txt" dir) "alpha\n")
+    (make-directory (expand-file-name ".git" dir))
+    (setq lsp-language-id-configuration
+          (cons '(text-mode . "plaintext") lsp-language-id-configuration))
+    (angelia-client-lsp-lsp-mode-setup
+     "localhost" 'text-mode
+     (format "f=$(mktemp -u); mkfifo $f; exec 3<&0; cat <&3 >$f & ANGELIA_STDIN_FIFO=$f emacs -Q --batch -l %s -l %s -f angelia-server-main"
+             angelia-tests--server-source
+             (expand-file-name "tests/fake-lsp-server.el" angelia-tests--project-root)))
+    (setq buf (find-file-noselect (concat "/@angelia:localhost:" dir "/a.txt")))
+    (unwind-protect
+        (with-current-buffer buf
+          (text-mode)
+          (lsp)
+          (with-timeout (15 (ert-fail "no language server"))
+            (while (not (cl-some (lambda (w) (eq 'initialized (lsp--workspace-status w)))
+                                 (lsp-workspaces)))
+              (accept-process-output nil 0.05)))
+          (let ((pid (lsp-get (funcall state) :pid))
+                (workspaces (lsp-workspaces))
+                (angelia-client-auto-reconnect nil))
+            (signal-process (angelia-client--master-process
+                             (gethash "localhost" angelia-client--masters))
+                            'SIGKILL)
+            (sleep-for 0.5)
+            (goto-char (point-min))
+            (insert "\u20ac")
+            (let ((t0 (float-time)))
+              (should-error (funcall state))
+              (should (< (- (float-time) t0) 1)))
+            (angelia-client-connect "localhost")
+            (should (equal workspaces (lsp-workspaces)))
+            (let ((now (funcall state)))
+              (should (= pid (lsp-get now :pid)))
+              (should (equal "\u20acalpha\n" (lsp-get now :text))))))
+      (with-current-buffer buf (set-buffer-modified-p nil))
+      (kill-buffer buf)
+      (angelia-tests-ensure-no-connections)
+      (delete-directory dir t))))
+
 ;;; test-lsp-mode.el ends here
