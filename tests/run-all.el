@@ -61,6 +61,7 @@ Layer 2 covers all SSH-localhost integration tests: file ops + PTY procs
        (angelia-tests--load-file "test-tty.el")
        (angelia-tests--load-file "test-lsp.el")
        (angelia-tests--load-file "test-lsp-mode.el")
+       (angelia-tests--load-file "test-magit.el")
        (angelia-tests--load-file "test-remote.el"))
     (3 (angelia-tests--load-file "test-resilience.el"))
     (_ (error "Unknown test layer: %S" layer)))

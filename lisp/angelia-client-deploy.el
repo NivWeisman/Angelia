@@ -141,6 +141,14 @@ remote server (see `angelia-client--ssh-args'), so its handlers time too."
   :group 'angelia
   :set (lambda (sym val) (set-default sym val) (setq tempus-debug val)))
 
+;; `make-nearby-temp-file' and others bind `temporary-file-directory' to a remote
+;; directory around code that ends up here.
+(defun angelia-client--local-temp-dir ()
+  "Return this machine's temporary directory."
+  (if (file-remote-p temporary-file-directory)
+      (default-toplevel-value 'temporary-file-directory)
+    temporary-file-directory))
+
 (defcustom angelia-client-simulated-delay-ms 0
   "Artificial per-response delay (ms) to request from the remote server.
 A testing aid: when >0 the client launches the server with ANGELIA_DELAY_MS set,
@@ -203,8 +211,8 @@ captures stderr to a temp file so we can read it back as a string."
                        (if stdin (format " (+%d bytes stdin)" (length stdin)) ""))
   ;; `call-process' asks the file handler about `default-directory'.  When that
   ;; is an Angelia URL, the question would re-enter connect without end.
-  (let* ((default-directory temporary-file-directory)
-         (stderr-file (make-temp-file "angelia-ssh-stderr-"))
+  (let* ((default-directory (angelia-client--local-temp-dir))
+         (stderr-file (make-temp-file (expand-file-name "angelia-ssh-stderr-" default-directory)))
          (coding-system-for-write 'binary)
          (coding-system-for-read  'binary))
     (unwind-protect

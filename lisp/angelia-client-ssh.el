@@ -50,7 +50,8 @@ Short, because a socket path is limited to about 100 bytes, of which ssh needs
     (unless (and angelia-client--master-dir
                  (file-directory-p angelia-client--master-dir))
       (setq angelia-client--master-dir
-            (let ((dir (make-temp-file "ang" t)))
+            (let ((dir (make-temp-file
+                        (expand-file-name "ang" (angelia-client--local-temp-dir)) t)))
               (if (< (string-bytes dir) 75)
                   dir
                 (delete-directory dir)
@@ -99,7 +100,7 @@ on HOST that takes its size from the local one ssh runs on."
 
 (defun angelia-client--user-master-p (host)
   "Return non-nil when the user's own ssh setup shares a live login to HOST."
-  (let ((default-directory temporary-file-directory)
+  (let ((default-directory (angelia-client--local-temp-dir))
         (run (lambda (&rest args)
                (with-temp-buffer
                  (and (eql 0 (apply #'call-process angelia-client-ssh-program
@@ -118,7 +119,7 @@ on HOST that takes its size from the local one ssh runs on."
 It is ready when `angelia-client--master-ready-p' says so.  It runs on a pty, so
 that ssh can ask for a password; see `angelia-client--master-prompt'."
   (let* ((socket (angelia-client--new-socket))
-         (default-directory temporary-file-directory)
+         (default-directory (angelia-client--local-temp-dir))
          (process-environment (cons "LC_ALL=C" process-environment))
          (command (append (list angelia-client-ssh-program)
                           (angelia-client--ssh-options)

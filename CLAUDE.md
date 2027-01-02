@@ -16,6 +16,7 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - `lisp/angelia-client-config.el` — optional: deploy + load a dedicated server config file (`angelia-server-config-file`) into the `--batch -Q` backend for custom methods / projects / LSP declarations. Re-applied on reconnect via `angelia-client-after-connect-functions`.
 - `lisp/angelia-client-vterm.el` — what vterm needs beyond a pty: remote shell, directory tracking, copy mode.
 - `lisp/angelia-client-git.el` — sends the git commands VC is about to run ahead of time, in one go.
+- `lisp/angelia-client-magit.el` — during a Magit refresh, sends what it asked the last time all at once. Only commands that `angelia-client-git--query-p` accepts; answers last until the refresh ends or anything changes (`angelia-client--note-change`).
 - `lisp/tempus.el` — standalone, zero-dependency timing utility (`tempus-measure`). Canonical source; the server **inlines** an equivalent copy in `angelia-server.el` (single-file deploy, see Tempus rule below).
 - `tests/test-server-unit.el` (Layer 0) — no SSH.
 - `tests/test-transport.el` (Layer 1) — SSH localhost.
@@ -24,6 +25,7 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - `tests/test-resilience.el` (Layer 3) — cut and frozen links, shared login, auto-save, persistent server, several Emacsen at once. Do not run it next to Layer 1, which deletes the deployed server file.
 - `tests/test-lsp-mode.el` — the real lsp-mode against `tests/fake-lsp-server.el`; skipped unless lsp-mode is on `load-path`.
 - `tests/test-tty.el` — terminals for other packages, with and without the persistent server; the vterm part is skipped unless vterm and its module are on `load-path`.
+- `tests/test-magit.el` — VC, and the real Magit (skipped unless it is on `load-path`), checked with a local git.
 - `tests/test-helpers.el`, `tests/run-all.el` — shared utilities and runner.
 
 ## Hard rules
@@ -63,6 +65,11 @@ ssh runs `angelia-server-relay-main`, which copies bytes to a detached server (`
 
 `make-process` with a pty goes to `angelia-client--make-tty-process` (lisp/angelia-client-proc.el). Packages use Emacs primitives on the result, so it must be a real local process on a pty.
 
+- **Processes that packages start are real ones.** `start-file-process` goes through `make-process`; status, exit code, input and signals must be right, since Magit, VC and `compile` wait for them. The stand-in for a process on the persistent server really exits with the remote status.
+- **Pass on the caller's environment** (`angelia-client--caller-env`) with every command. Losing `GIT_INDEX_FILE` makes Magit change the wrong index.
+- **Use `angelia-client--local-temp-dir`, never `temporary-file-directory`**, for local files: callers bind the latter to a remote directory.
+- **Quote with `angelia-client--quote-arg` inside `angelia-client--sh-command`**, which also handles newlines.
+
 - Direct mode: the process is `ssh -tt`. Persistent mode: it is a local `cat` standing for a `proc/start` session. Test both.
 - Never wait for the host in anything that runs on typing, output or a resize.
 - What is typed may be a password: never log it. The server hides the data of `proc/input` in its log of raw frames.
@@ -78,7 +85,7 @@ When something fails, the debug log should contain enough to diagnose it without
 
 **Tempus timing.** Wrap every RPC task in `tempus-measure` (label + body) — client calls (`angelia-client-call`, the handshake, `angelia-client-async`) and the server handler `funcall` in `angelia-server--dispatch`. For start/end that straddle callbacks use `tempus-log-since`. Timing logs **only in debug mode** (`tempus-debug`), driven locally by the `angelia-client-debug` defcustom and remotely by the `ANGELIA_DEBUG` env var (the client prepends `ANGELIA_DEBUG=1` to the remote launch when its own debug is on, so the two stay in lockstep). It is logged on both success and error. Use Tempus to find bottlenecks; **never hand-roll `(float-time (time-subtract …))` for new timing** — call `tempus-measure`. Debug mode gates *only* Tempus timing; the rest of the logging above stays always-on. The canonical source is `lisp/tempus.el`; the server inlines an equivalent section to keep the single-file deploy + SHA1 handshake intact, so **edit both copies together**.
 
-**Latency simulation (testing only).** Set `angelia-client-simulated-delay-ms` (>0) to make the client launch the server with `ANGELIA_DELAY_MS=N`; the server then sleeps that many ms once per request in `angelia-server--dispatch` (`angelia-server--simulate-delay`), so a localhost connection mimics a real, latent link. The delay sits *outside* the handler's `tempus-measure`, so server handler timing stays honest while the client round-trip reflects it. Never enable it in normal use.
+**Latency simulation (testing only).** Set `angelia-client-simulated-delay-ms` (>0) to make the client launch the server with `ANGELIA_DELAY_MS=N`; the server then sleeps that many ms once per request in `angelia-server--dispatch` (`angelia-server--simulate-delay`), so a localhost connection mimics a real, latent link. The delay sits *outside* the handler's `tempus-measure`, so server handler timing stays honest while the client round-trip reflects it. Never enable it in normal use. It sleeps for each request in turn, so requests sent in parallel look slower than on a real link; to measure those, delay ssh itself (a `ProxyCommand`).
 
 ## Build order and gates
 

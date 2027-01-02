@@ -173,6 +173,102 @@
       (let ((default-directory "/")) (angelia-tests-ensure-no-connections)))))
 
 ;; ---------------------------------------------------------------------------
+;; `start-file-process', and the environment.
+
+(defun angelia-tests--sfp (input script)
+  "Run SCRIPT with `start-file-process', send it INPUT; return (OUTPUT PROC EVENT)."
+  (with-temp-buffer
+    (let* ((event nil) (buf (current-buffer))
+           (proc (start-file-process "sfp" buf "sh" "-c" script)))
+      (set-process-sentinel proc (lambda (_p e) (setq event e)))
+      (when input
+        (process-send-string proc input)
+        (process-send-eof proc))
+      (angelia-tests--tty-wait (lambda () event) script)
+      (list (with-current-buffer buf (buffer-string)) proc event))))
+
+(ert-deftest test-start-file-process-is-real ()
+  "Status, exit code, input and terminal are those of a local process."
+  (angelia-tests--tty-both dir
+    (dolist (process-connection-type '(nil t))
+      (ert-info ((format "process-connection-type: %s" process-connection-type))
+        (pcase-let ((`(,out ,proc ,event)
+                     (angelia-tests--sfp nil "test -t 1 && echo TTY; pwd; exit 3")))
+          (should (equal out (concat (and process-connection-type "TTY\n")
+                                     (directory-file-name dir) "\n")))
+          (should (eq 'exit (process-status proc)))
+          (should (eq 3 (process-exit-status proc)))
+          (should (equal "exited abnormally with code 3\n" event)))
+        (should (equal "finished\n" (nth 2 (angelia-tests--sfp nil "true"))))))
+    (let ((process-connection-type nil))
+      (should (equal "a\nb\n" (car (angelia-tests--sfp "a\nb\n" "cat")))))))
+
+(ert-deftest test-compile-and-shell ()
+  "`compile' notices the end and the exit code; a `shell' has a terminal."
+  (angelia-tests--tty-both dir
+    (let* (result
+           (compilation-finish-functions (list (lambda (_b msg) (setq result msg))))
+           (buf (save-window-excursion (compile "echo one; exit 2"))))
+      (angelia-tests--tty-wait (lambda () result) "compile")
+      (should (string-match-p "code 2" result))
+      (should (string-match-p "^one$" (with-current-buffer buf (buffer-string))))
+      (kill-buffer buf))
+    (let* ((kill-buffer-query-functions nil)
+           (explicit-shell-file-name "/bin/sh")
+           (buf (save-window-excursion (shell (generate-new-buffer-name "*sh*")))))
+      (with-current-buffer buf
+        (process-send-string (get-buffer-process buf) "test -t 0 && echo T''TY\n")
+        (angelia-tests--tty-wait
+         (lambda () (string-match-p "TTY" (buffer-string))) "shell"))
+      (kill-buffer buf))))
+
+(ert-deftest test-tty-killed-remotely ()
+  "A program on the persistent server's terminal that is killed shows as killed."
+  (angelia-tests--tty-both dir
+    (when persistent
+      (let* ((tty (angelia-tests--tty-start "kill -TERM $$")))
+        (angelia-tests--tty-wait (lambda () (funcall (nth 2 tty))) "exit")
+        (should (eq 'signal (process-status (car tty))))
+        (should (eq 15 (process-exit-status (car tty))))))))
+
+(ert-deftest test-caller-environment-is-passed-on ()
+  "Variables bound around a call reach the program, whichever way it is started."
+  (angelia-tests--tty-both dir
+    (let ((process-environment
+           (append '("ODD=it's $HOME \"x\"\nline 2" "LANG" "HOME=/nowhere")
+                   process-environment))
+          (script "echo \"<$ODD> <${LANG-unset}>\"\ntest \"$HOME\" != /nowhere")
+          (want "<it's $HOME \"x\"\nline 2> <unset>\n"))
+      (with-temp-buffer
+        (should (eq 0 (process-file "sh" nil t nil "-c" script)))
+        (should (equal want (buffer-string))))
+      (dolist (process-connection-type '(nil t))
+        (let ((r (angelia-tests--sfp nil script)))
+          (should (equal want (car r)))
+          (should (equal "finished\n" (nth 2 r))))))))
+
+;; What Magit 3 binds instead of `process-environment' in remote directories.
+(defvar magit-tramp-process-environment nil)
+
+(ert-deftest test-caller-environment-of-old-magit ()
+  "Magit 3 names a temporary index in a variable of its own."
+  (let ((magit-tramp-process-environment '("GIT_INDEX_FILE=/x")))
+    (should (equal '(("GIT_INDEX_FILE" . "/x")) (angelia-client--caller-env)))))
+
+(ert-deftest test-write-with-remote-temporary-directory ()
+  "`make-nearby-temp-file' works, and so does all else with its binding."
+  (angelia-tests--tty-both dir
+    (let ((near (make-nearby-temp-file "near")))
+      (should (file-remote-p near))
+      (should (file-exists-p near))
+      (delete-file near))
+    (let ((temporary-file-directory (temporary-file-directory)))
+      (write-region "x" nil (concat default-directory "f") nil 'silent)
+      (should (equal "x" (with-temp-buffer
+                           (insert-file-contents (concat default-directory "f"))
+                           (buffer-string)))))))
+
+;; ---------------------------------------------------------------------------
 ;; The real vterm.
 
 (defun angelia-tests--vterm-expect (regexp)

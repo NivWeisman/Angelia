@@ -83,7 +83,7 @@ must contain no single quotes (a csh login-wrap constraint)."
   (angelia-client--log "lsp: spawn host=%s cmd=%s" host lsp-command)
   ;; ssh is a local program: from a remote `default-directory' Emacs would ask
   ;; the file handler where to run it.
-  (let ((default-directory temporary-file-directory))
+  (let ((default-directory (angelia-client--local-temp-dir)))
     (apply #'make-process
            (append
             args

@@ -45,7 +45,7 @@ vterm reuses a buffer that is already open; `C-u M-x vterm` opens another one.
 
 - Other packages get a real terminal as well when they start a process with
   `make-process`, a pty and `:file-handler t`, as [eat](https://codeberg.org/akib/emacs-eat)
-  does. `M-x shell` and `M-x compile` still use pipes.
+  does, and so do `M-x shell` and `M-x compile`.
 - To use another shell: `(add-to-list 'vterm-tramp-shells '("angelia" "/bin/zsh"))`.
 - For the buffer to follow `cd`, set up vterm's
   [shell-side configuration](https://github.com/akermu/emacs-libvterm#shell-side-configuration)
@@ -54,6 +54,19 @@ vterm reuses a buffer that is already open; `C-u M-x vterm` opens another one.
   below). Then it goes on after reconnecting; keys typed meanwhile are dropped.
 
 `M-x angelia-client-term` needs no other package, but shows raw output.
+
+## Git
+
+Magit, VC, diff-hl and git-timemachine work in remote directories, with the git of that
+host. Commit messages are edited in your local Emacs, and when git asks for a password,
+so does Magit.
+
+To be fast on distant hosts, Angelia sends what Magit asked at the last refresh again at
+the start of the next one, all at once: about 30 short git commands that change nothing.
+To turn this off, set `angelia-client-magit-send-ahead` to nil.
+
+Staging a hunk with diff-hl (`diff-hl-stage-current-hunk`) does not work: it gives the
+remote git the name of a local file. Use Magit for that.
 
 ## External-change detection & auto-revert
 

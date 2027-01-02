@@ -15,6 +15,7 @@
 (require 'angelia-client)
 (require 'angelia-client-proc)
 (require 'angelia-client-git)
+(require 'angelia-client-magit)
 ;; `filenotify' gives us `file-notify-callback', the entry point that feeds
 ;; remote change events back into Emacs's watch machinery (auto-revert, etc.).
 (require 'filenotify)
@@ -442,7 +443,7 @@ No file handler may act on it a second time, and it needs no lock file."
   (declare (indent 0) (debug (body)))
   `(let ((file-name-handler-alist nil)
          (create-lockfiles nil)
-         (default-directory temporary-file-directory))
+         (default-directory (angelia-client--local-temp-dir)))
      ,@body))
 
 (defun angelia-client-files--fetch (host remote local &optional limit near)
@@ -495,7 +496,7 @@ going to visit REMOTE, so that Emacs will ask about the files near it."
 The extension keeps rules that go by name, such as `auto-coding-alist', working."
   (declare (indent 2) (debug (symbolp form body)))
   `(let ((,var (make-temp-file
-                (expand-file-name "angelia-" temporary-file-directory) nil
+                (expand-file-name "angelia-" (angelia-client--local-temp-dir)) nil
                 (let ((ext (file-name-extension ,filename t)))
                   (and ext (not (string-match-p "/" ext)) ext)))))
      (unwind-protect (progn ,@body)
@@ -578,7 +579,7 @@ empty that when they restart."
   "Implement `file-local-copy' for REMOTE on HOST, visited as FILENAME.
 `jka-compr' and `epa-file' read compressed and encrypted files through this."
   (let ((local (make-temp-file
-                (expand-file-name "angelia-" temporary-file-directory) nil
+                (expand-file-name "angelia-" (angelia-client--local-temp-dir)) nil
                 (file-name-extension filename t)))
         ok)
     (unwind-protect
@@ -841,7 +842,11 @@ look like \"no such file\"."
         (car hit)
       (let ((params (angelia-client-files--params "path" remote)))
         (when near (puthash "near" near params))
-        (let ((stat (angelia-client-call host 'file/stat params)))
+        (let ((stat (if (or fresh near)
+                        (angelia-client-call host 'file/stat params)
+                      (angelia-client-magit--stat
+                       host remote
+                       (lambda () (angelia-client-call host 'file/stat params))))))
           (angelia-client-files--learn-near host (plist-get stat :near))
           (angelia-client-files--cache-put angelia-client-files--stat-cache
                                            (cons host remote) stat))))))
@@ -942,17 +947,16 @@ A separate stderr needs pipes: a remote terminal has only one stream."
 Runs the command over an ssh session of its own, so the caller gets a real process whose
 status, input and signals work.  This is what lsp-mode's own clients use.  For
 commands that want a terminal, see `angelia-client--make-tty-process'."
+  ;; The command may change files.
+  (angelia-client--note-change)
   (if (angelia-client-files--wants-tty-p args)
       (angelia-client--make-tty-process host remote-dir args)
-    (let* ((command (mapconcat #'angelia-client--quote-arg
-                               (plist-get args :command) " "))
-           (dir (angelia-client--quote-dir remote-dir))
-           (default-directory temporary-file-directory)
+    (let* ((command (angelia-client--sh-command remote-dir (plist-get args :command)))
+           (default-directory (angelia-client--local-temp-dir))
            (args (copy-sequence args)))
       (setq args (plist-put args :command
                             (angelia-client--ssh-argv
-                             host (angelia-client--login-wrap-any
-                                   host (format "cd %s && exec %s" dir command)))))
+                             host (angelia-client--login-wrap-any host command))))
       (setq args (plist-put args :connection-type 'pipe))
       (setq args (plist-put args :file-handler nil))
       (apply #'make-process args))))
@@ -1174,14 +1178,20 @@ ARGS is (PROGRAM &optional INFILE BUFFER DISPLAY &rest CMDARGS)."
          (out-buf (car dest))
          (err-dest (cdr dest))
          (argv (cons program cmdargs))
+         (env (angelia-client--caller-env))
          (angelia-client--read-only
           (or (not process-file-side-effects)
               (angelia-client-git--query-p argv)))
-         (result (or (and (null stdin) (angelia-client-git--take host remote-dir argv))
+         (result (or (and (null stdin) (angelia-client-git--take host remote-dir argv env))
                      (progn
-                       (angelia-client-git--run-ahead host remote-dir argv)
-                       (angelia-client--exec host argv
-                                             :cwd remote-dir :stdin stdin))))
+                       (angelia-client-git--run-ahead host remote-dir argv env)
+                       (let ((run (lambda ()
+                                    (angelia-client--exec
+                                     host argv
+                                     :cwd remote-dir :stdin stdin :env env))))
+                         (if stdin (funcall run)
+                           (angelia-client-magit--exec
+                            host remote-dir argv env run))))))
          (exit (plist-get result :exit))
          (signal (plist-get result :signal))
          (stdout (plist-get result :stdout))
@@ -1210,17 +1220,15 @@ ARGS is (PROGRAM &optional INFILE BUFFER DISPLAY &rest CMDARGS)."
 
 (defun angelia-client-files--start-file-process (host remote-dir args)
   "Implement `start-file-process' for an angelia `default-directory'.
-ARGS is (NAME BUFFER PROGRAM &rest CMDARGS).  Returns a process object."
-  (let* ((name    (nth 0 args))
-         (buffer  (nth 1 args))
-         (program (nth 2 args))
-         (cmdargs (nthcdr 3 args))
-         (buf (cond ((null buffer) nil)
-                    ((bufferp buffer) buffer)
-                    ((stringp buffer) (get-buffer-create buffer))
-                    (t nil))))
-    (angelia-client--exec-async host (cons program cmdargs) buf name
-                                :cwd remote-dir)))
+ARGS is (NAME BUFFER PROGRAM &rest CMDARGS).  Returns a real process, which has
+a terminal when `process-connection-type' asks for one, as a local one would."
+  (let ((buffer (nth 1 args)))
+    (angelia-client-files--make-process
+     host remote-dir
+     (list :name (nth 0 args)
+           :buffer (if (stringp buffer) (get-buffer-create buffer) buffer)
+           :command (nthcdr 2 args)
+           :connection-type (if process-connection-type 'pty 'pipe)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Main dispatcher + registration.
@@ -1498,9 +1506,11 @@ Unrecognized operations fall through to the default handler chain."
       ;; chdir, but pointing at the local /tmp is what TRAMP does and works
       ;; in practice -- the buffer's logical default-directory remains
       ;; angelia, only the OS-level cwd of the process tree falls back.
-      temporary-file-directory)
+      (angelia-client--local-temp-dir))
      ((eq operation 'temporary-file-directory)
-      (angelia-client-files--make-path host "/tmp/"))
+      (if angelia-client-magit--errors-here
+          (angelia-client--local-temp-dir)
+        (angelia-client-files--make-path host "/tmp/")))
      ((eq operation 'make-nearby-temp-file)
       ;; (make-nearby-temp-file PREFIX &optional DIR-FLAG SUFFIX) -- create
       ;; a temp file living on the same host as the surrounding code so

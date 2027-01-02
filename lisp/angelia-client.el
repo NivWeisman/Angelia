@@ -598,7 +598,7 @@ it keeps the old one in case it recovers.  Checked only with
   (when (and (> angelia-client-silence-limit 0)
              (angelia-client--master-live-p
               (gethash (angelia-client--conn-host conn) angelia-client--masters)))
-    (let ((default-directory temporary-file-directory)
+    (let ((default-directory (angelia-client--local-temp-dir))
           (host (angelia-client--conn-host conn)))
       (setf (angelia-client--conn-echo conn)
             (make-process
@@ -750,7 +750,7 @@ SERVER-ID and REJOIN are as for `angelia-client--server-command'."
     (unwind-protect
         ;; The current buffer may live on the host itself; starting ssh from
         ;; such a directory would ask the file handler to connect first.
-        (let ((default-directory temporary-file-directory))
+        (let ((default-directory (angelia-client--local-temp-dir)))
           (condition-case err
               (pcase (angelia-client--attempt-phase attempt)
                 ('nil (angelia-client--step-start attempt))

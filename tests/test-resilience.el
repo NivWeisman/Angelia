@@ -162,10 +162,12 @@
   "A process whose server is gone reports its end instead of hanging."
   (angelia-tests--res dir
     (let* ((default-directory (angelia-tests--res-url dir))
-           (ended nil)
-           (p (start-file-process "s" nil "sleep" "60")))
+           (ended nil) (running nil)
+           (p (start-file-process "s" nil "sh" "-c" "echo running; sleep 60")))
       (set-process-sentinel p (lambda (_p e) (setq ended e)))
-      (angelia-client--drain)
+      (set-process-filter p (lambda (_p _s) (setq running t)))
+      ;; Cut any earlier, and ssh would log in by itself.
+      (angelia-tests--res-wait (lambda () running) 15)
       (angelia-tests--res-cut)
       (angelia-tests--res-wait (lambda () ended) 15)
       (should-not (process-live-p p)))))
