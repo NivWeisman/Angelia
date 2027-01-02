@@ -36,6 +36,25 @@ exception is your own `user-emacs-directory` (usually `~/.emacs.d/`), which is
 always the local one, so Emacs finds its tree-sitter grammars and other files.
 To open the remote one, name it in full: `/@angelia:HOST:~/.emacs.d/`.
 
+## Terminals
+
+With [vterm](https://github.com/akermu/emacs-libvterm) installed, `M-x vterm` in a
+remote buffer opens your login shell on that host, in the buffer's directory.
+Full-screen programs such as `vim` and `htop` work and follow the window's size.
+vterm reuses a buffer that is already open; `C-u M-x vterm` opens another one.
+
+- Other packages get a real terminal as well when they start a process with
+  `make-process`, a pty and `:file-handler t`, as [eat](https://codeberg.org/akib/emacs-eat)
+  does. `M-x shell` and `M-x compile` still use pipes.
+- To use another shell: `(add-to-list 'vterm-tramp-shells '("angelia" "/bin/zsh"))`.
+- For the buffer to follow `cd`, set up vterm's
+  [shell-side configuration](https://github.com/akermu/emacs-libvterm#shell-side-configuration)
+  on the remote host.
+- A terminal ends with the connection, unless the server keeps running (see
+  below). Then it goes on after reconnecting; keys typed meanwhile are dropped.
+
+`M-x angelia-client-term` needs no other package, but shows raw output.
+
 ## External-change detection & auto-revert
 
 Angelia records each visited file's real remote mtime, so `save-buffer` warns

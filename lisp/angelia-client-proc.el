@@ -409,6 +409,27 @@ unibyte strings; for unbounded output use the async path instead."
               :stdout stdout
               :stderr stderr)))))
 
+(defun angelia-client--finish-process (proc info)
+  "End PROC, which stands for a remote process, as INFO, its exit event, says.
+Its sentinel gets the message it would get for a local process."
+  (let* ((code (plist-get info :code))
+         (sig (plist-get info :signal))
+         (s (process-sentinel proc))
+         (event (cond ((and sig (not (eq sig :null))) (format "signal %s\n" sig))
+                      ((and (integerp code) (zerop code)) "finished\n")
+                      (t (format "exited abnormally with code %S\n" code)))))
+    (process-put proc 'angelia-exit-code (and (integerp code) code))
+    (process-put proc 'angelia-signal sig)
+    ;; Or the sentinel would run twice.
+    (set-process-sentinel proc #'ignore)
+    (when (process-live-p proc)
+      (ignore-errors (delete-process proc)))
+    (set-process-sentinel proc s)
+    (when s
+      (condition-case err
+          (funcall s proc event)
+        (error (angelia-client--log-error "remote process sentinel" err))))))
+
 (cl-defun angelia-client--exec-async (host argv buffer name
                                            &key cwd env filter sentinel
                                            coding)
@@ -473,37 +494,240 @@ string and delete the pipe (so `process-status' flips to closed and
                                         (insert bytes)
                                         (set-marker m (point))))))))))
                          ("exit"
-                          (let ((code (plist-get p :code))
-                                (sig  (plist-get p :signal))
-                                (s    (process-sentinel proc)))
-                            (process-put proc 'angelia-exit-code
-                                         (and (integerp code) code))
-                            (process-put proc 'angelia-signal sig)
-                            ;; Or the sentinel would run twice.
-                            (set-process-sentinel proc #'ignore)
-                            (when (process-live-p proc)
-                              (ignore-errors (delete-process proc)))
-                            (set-process-sentinel proc s)
-                            (when s
-                              (let ((event
-                                     (cond ((and sig (not (eq sig :null)))
-                                            (format "signal %s\n" sig))
-                                           ((and (integerp code) (zerop code))
-                                            "finished\n")
-                                           (t
-                                            (format "exited abnormally with code %S\n"
-                                                    code)))))
-                                (condition-case err
-                                    (funcall s proc event)
-                                  (error
-                                   (angelia-client--log-error
-                                    "exec-async sentinel" err)))))))))
+                          (angelia-client--finish-process proc p))))
        (lambda (_p) nil))
       proc)))
 
 (defun angelia-client--exec-process-exit-status (proc)
   "Return PROC's effective exit status (the one our sentinel recorded)."
   (or (process-get proc 'angelia-exit-code) -1))
+
+;; ---------------------------------------------------------------------------
+;; Terminals for other packages.
+;;
+;; vterm, eat and others want a process object from `make-process' that behaves
+;; like a local one on a pty: Emacs primitives send its input and set its window
+;; size.  There are two ways to provide one:
+;;
+;; - Normally it is ssh itself on a local pty, with a pty on the host (`ssh -tt').
+;;   It ends with the connection, like everything else then.
+;; - With a detached server it must outlive ssh.  The program then runs on a pty of
+;;   that server, and the local process only stands for it: `cat' on a raw pty,
+;;   which hands what is typed back to us.  Output goes straight to its filter.
+
+(defun angelia-client--tty-command (dir command)
+  "Return the sh command that runs COMMAND, a list, in the remote DIR on a pty.
+Environment variables that the caller has bound locally are passed on, as
+`process-environment' would do for a local process.  Contains no single quotes."
+  (let ((global (default-toplevel-value 'process-environment))
+        seen env)
+    (dolist (entry process-environment)
+      (when (string-match "\\`\\([A-Za-z_][A-Za-z0-9_]*\\)\\(=\\(\\(?:.\\|\n\\)*\\)\\)?\\'"
+                          entry)
+        (let ((name (match-string 1 entry))
+              (value (and (match-beginning 2) (match-string 3 entry))))
+          (unless (or (member name seen)
+                      (member entry global)
+                      ;; What these say is about this machine.
+                      (member name '("PATH" "HOME" "PWD" "SHELL" "TMPDIR")))
+            (push (if value
+                      (format "export %s=%s; " name (angelia-client--quote-arg value))
+                    (format "unset %s; " name))
+                  env))
+          (push name seen))))
+    (concat
+     ;; As Emacs sets up a local pty.
+     "stty -echo -onlcr 2>/dev/null; "
+     (apply #'concat (nreverse env))
+     (format "cd %s && exec %s" (angelia-client--quote-dir dir)
+             (mapconcat #'angelia-client--quote-arg command " ")))))
+
+(defun angelia-client--quote-arg (arg)
+  "Quote ARG for sh without using single quotes; see `angelia-client--login-wrap'."
+  (replace-regexp-in-string "\\\\?'" "\"$(printf \"\\\\047\")\""
+                            (shell-quote-argument arg) t t))
+
+(defun angelia-client--quote-dir (dir)
+  "Quote the remote directory DIR for sh, leaving a leading ~ to it."
+  (if (string-match "\\`\\(~[^/]*\\)\\(\\(?:.\\|\n\\)*\\)" dir)
+      (let ((home (match-string 1 dir))
+            (rest (match-string 2 dir)))
+        (concat home (and (not (equal rest "")) (angelia-client--quote-arg rest))))
+    (angelia-client--quote-arg dir)))
+
+(defun angelia-client--make-tty-process (host dir args)
+  "Implement `make-process' with ARGS, its plist, on a pty in DIR on HOST."
+  (let* ((command (angelia-client--tty-command dir (plist-get args :command)))
+         (default-directory temporary-file-directory)
+         (args (copy-sequence args))
+         (conn (or (angelia-client--existing-live-connection host)
+                   (and angelia-client-persistent-server
+                        (angelia-client--ready host)))))
+    (setq args (plist-put args :file-handler nil))
+    (setq args (plist-put args :connection-type 'pty))
+    (if (and conn (angelia-client--conn-server-id conn))
+        (angelia-client--make-detached-tty conn command args)
+      (setq args (plist-put args :command
+                            (angelia-client--ssh-argv
+                             host (angelia-client--login-wrap-any host command) t)))
+      (let ((proc (apply #'make-process args)))
+        (process-put proc 'angelia-resize
+                     ;; ssh passes the size on by itself, but may do so before the
+                     ;; program has set its own; this makes it do so again.
+                     (lambda (_rows _cols again)
+                       (when (and again (process-live-p proc))
+                         (signal-process proc 'SIGWINCH))))
+        (letrec ((first (lambda (p &rest _)
+                          (remove-function (process-filter p) first)
+                          (angelia-client--tty-send-size p))))
+          (add-function :before (process-filter proc) first))
+        proc))))
+
+(defun angelia-client--tty-send-size (proc)
+  "Tell the terminal behind PROC the size Emacs last gave PROC, if any."
+  (when-let ((size (process-get proc 'angelia-size)))
+    (funcall (process-get proc 'angelia-resize) (car size) (cdr size) t)))
+
+(defun angelia-client--note-window-size (proc rows cols)
+  "Pass on that PROC, if it is a remote terminal, now has ROWS and COLS."
+  (when-let ((resize (and (processp proc) (process-get proc 'angelia-resize))))
+    (process-put proc 'angelia-size (cons rows cols))
+    (funcall resize rows cols nil)))
+
+(advice-add 'set-process-window-size :after #'angelia-client--note-window-size)
+
+(defun angelia-client--make-detached-tty (conn command args)
+  "Run COMMAND on a pty of the detached server behind CONN.
+Return a local process that stands for it, made with ARGS."
+  (let* ((host (angelia-client--conn-host conn))
+         (name (plist-get args :name))
+         (params (make-hash-table :test #'equal))
+         session started ended
+         (typed (make-pipe-process
+                 :name (format "%s input" name) :noquery t :coding 'binary
+                 :buffer nil
+                 :filter (lambda (_p bytes)
+                           (when session
+                             (angelia-client--tty-input host session bytes)))
+                 :sentinel (lambda (_p _event)
+                             (when (and session (not ended)) ; killed here
+                               (setq ended t)
+                               (angelia-client--tty-close host conn session)))))
+         (proc (progn
+                 (setq args (plist-put args :stderr typed))
+                 (setq args (plist-put args :command
+                                       '("/bin/sh" "-c" "stty raw -echo; exec cat >&2")))
+                 (apply #'make-process args))))
+    (condition-case err
+        (progn
+          (puthash "argv" (vector "/bin/sh" "-c" command) params)
+          (setq session (plist-get (angelia-client--request conn 'proc/start params)
+                                   :session)))
+      ((error quit)
+       (set-process-sentinel proc #'ignore)
+       (delete-process proc)
+       (signal (car err) (cdr err))))
+    (process-put proc 'angelia-host host)
+    (process-put proc 'angelia-session session)
+    (process-put proc 'angelia-resize
+                 (lambda (rows cols _again)
+                   (let ((p (make-hash-table :test #'equal)))
+                     (puthash "session" session p)
+                     (puthash "rows" rows p)
+                     (puthash "cols" cols p)
+                     (angelia-client--tty-request host 'proc/resize p))))
+    ;; Deferred: callers set the terminal up after this returns.
+    (angelia-client--defer
+     #'angelia-client-register-session conn session
+     (lambda (kind p)
+       (pcase kind
+         ("output"
+          (angelia-client--tty-output proc (base64-decode-string (plist-get p :data)))
+          (unless started
+            (setq started t)
+            (angelia-client--tty-send-size proc)))
+         ("exit"
+          (setq ended t)
+          (if (process-get proc 'angelia-hold)
+              (process-put proc 'angelia-held-exit p)
+            (angelia-client--finish-process proc p)))))
+     #'ignore)
+    (angelia-client--log "terminal: host=%s session=%s" host session)
+    proc))
+
+(defun angelia-client--tty-output (proc bytes)
+  "Give BYTES, output of a remote terminal, to the filter of PROC.
+They are decoded as PROC's coding system says; a UTF-8 character that is cut in
+two waits for its second half.  Nothing is delivered while output is on hold."
+  (if (process-get proc 'angelia-hold)
+      (process-put proc 'angelia-held (cons bytes (process-get proc 'angelia-held)))
+    (let ((coding (or (car (process-coding-system proc)) 'binary)))
+      (setq bytes (concat (process-get proc 'angelia-partial) bytes))
+      (process-put proc 'angelia-partial nil)
+      (when (and (eq 'utf-8 (coding-system-type coding))
+                 (string-match "[\xc0-\xff][\x80-\xbf]*\\'" bytes))
+        (let* ((at (match-beginning 0))
+               (lead (aref bytes at)))
+          (when (< (- (length bytes) at)
+                   (cond ((>= lead #xf0) 4) ((>= lead #xe0) 3) (t 2)))
+            (process-put proc 'angelia-partial (substring bytes at))
+            (setq bytes (substring bytes 0 at)))))
+      (when (process-live-p proc)
+        (funcall (or (process-filter proc) #'internal-default-process-filter)
+                 proc (decode-coding-string bytes coding t))))))
+
+(defun angelia-client--tty-hold (proc hold)
+  "Stop delivering the output of the remote terminal PROC, or go on if HOLD is nil."
+  (process-put proc 'angelia-hold hold)
+  (unless hold
+    (let ((held (nreverse (process-get proc 'angelia-held)))
+          (info (process-get proc 'angelia-held-exit)))
+      (process-put proc 'angelia-held nil)
+      (process-put proc 'angelia-held-exit nil)
+      (when held (angelia-client--tty-output proc (apply #'concat held)))
+      (when info (angelia-client--finish-process proc info)))))
+
+(defun angelia-client--tty-request (host method params)
+  "Send METHOD with PARAMS to HOST without waiting; return nil if it is away."
+  (when-let ((conn (angelia-client--existing-live-connection host)))
+    ;; An answer is due, so check the link if none comes.
+    (unless (angelia-client--conn-asked conn)
+      (setf (angelia-client--conn-asked conn) (float-time)))
+    (angelia-client-async host method params nil #'ignore)
+    t))
+
+(defun angelia-client--tty-input (host session bytes)
+  "Send BYTES, typed in a terminal, to SESSION on HOST.
+While HOST is away they are dropped: nobody wants a command to run minutes after
+it was typed."
+  (let ((p (make-hash-table :test #'equal)))
+    (puthash "session" session p)
+    (puthash "data" (base64-encode-string bytes t) p)
+    (unless (angelia-client--tty-request host 'proc/input p)
+      (angelia-client--retry host)
+      (message "angelia: no connection to %s; your typing was not sent" host))))
+
+(defun angelia-client--tty-close (host conn session)
+  "End SESSION on HOST, whose local process is gone.  CONN is where it began."
+  (let ((now (angelia-client--existing-live-connection host))
+        (link (gethash host angelia-client--links))
+        (p (make-hash-table :test #'equal)))
+    ;; A server we return to ends the sessions that we no longer know.
+    (dolist (c (delq nil (list conn now (and link (angelia-client--link-prior link)))))
+      (angelia-client-deregister-session c session))
+    (puthash "session" session p)
+    (angelia-client--tty-request host 'session/close p)))
+
+(defun angelia-client--tty-resend-sizes (host)
+  "Tell the terminals on HOST, which has come back, their sizes."
+  (dolist (proc (process-list))
+    (when (and (process-live-p proc)
+               (process-get proc 'angelia-session)
+               (equal host (process-get proc 'angelia-host))
+               (process-get proc 'angelia-resize))
+      (angelia-client--tty-send-size proc))))
+
+(add-hook 'angelia-client-rejoin-functions #'angelia-client--tty-resend-sizes)
 
 ;; ---------------------------------------------------------------------------
 ;; M-x angelia-client-list-persisted -- tabulated browser.

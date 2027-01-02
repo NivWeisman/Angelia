@@ -14,6 +14,7 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - `lisp/angelia-client-ssh.el` — one shared ssh login (master) per host and Emacs; `angelia-client--ssh-argv` builds every ssh command line.
 - `lisp/angelia-client-files.el` — `file-name-handler-alist` entry for `/@angelia:HOST:/path`.
 - `lisp/angelia-client-config.el` — optional: deploy + load a dedicated server config file (`angelia-server-config-file`) into the `--batch -Q` backend for custom methods / projects / LSP declarations. Re-applied on reconnect via `angelia-client-after-connect-functions`.
+- `lisp/angelia-client-vterm.el` — what vterm needs beyond a pty: remote shell, directory tracking, copy mode.
 - `lisp/angelia-client-git.el` — sends the git commands VC is about to run ahead of time, in one go.
 - `lisp/tempus.el` — standalone, zero-dependency timing utility (`tempus-measure`). Canonical source; the server **inlines** an equivalent copy in `angelia-server.el` (single-file deploy, see Tempus rule below).
 - `tests/test-server-unit.el` (Layer 0) — no SSH.
@@ -22,6 +23,7 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - `tests/test-remote.el` — end-to-end behaviour, touching the target only through Angelia; also `make test-remote HOST=myhost [DIR=/dir]` against a real host, confined to one new directory.
 - `tests/test-resilience.el` (Layer 3) — cut and frozen links, shared login, auto-save, persistent server, several Emacsen at once. Do not run it next to Layer 1, which deletes the deployed server file.
 - `tests/test-lsp-mode.el` — the real lsp-mode against `tests/fake-lsp-server.el`; skipped unless lsp-mode is on `load-path`.
+- `tests/test-tty.el` — terminals for other packages, with and without the persistent server; the vterm part is skipped unless vterm and its module are on `load-path`.
 - `tests/test-helpers.el`, `tests/run-all.el` — shared utilities and runner.
 
 ## Hard rules
@@ -57,6 +59,14 @@ ssh runs `angelia-server-relay-main`, which copies bytes to a detached server (`
 - Memory is bounded by stopping the producing process (SIGSTOP), because Emacs drops the rest of the output of a process that ends while its filter is `t`.
 - The direct mode must keep working unchanged; it is the default.
 
+## Terminals for other packages
+
+`make-process` with a pty goes to `angelia-client--make-tty-process` (lisp/angelia-client-proc.el). Packages use Emacs primitives on the result, so it must be a real local process on a pty.
+
+- Direct mode: the process is `ssh -tt`. Persistent mode: it is a local `cat` standing for a `proc/start` session. Test both.
+- Never wait for the host in anything that runs on typing, output or a resize.
+- What is typed may be a password: never log it. The server hides the data of `proc/input` in its log of raw frames.
+
 ## Debug-first
 
 Every subsystem must be observable. Bare minimum logging:
@@ -76,4 +86,4 @@ Build strictly in the order in the plan (`/home/vboxuser/.claude/plans/project-e
 
 ## Deferred — do NOT build
 
-LSP proxying, remote PTY/shell, session/stream IDs, process persistence (dtach/screen integration), chunked file transfer. (The user has since asked for the persistent server above.) The async loop + `conn`-to-handlers shape already accommodates them later.
+LSP proxying, session/stream IDs, process persistence (dtach/screen integration), chunked file transfer. (The user has since asked for the persistent server and the terminals above.) The async loop + `conn`-to-handlers shape already accommodates them later.

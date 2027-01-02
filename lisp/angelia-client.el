@@ -127,6 +127,9 @@ dropped connection comes back.  Runs on the initial connect too (a no-op when
 the host has no prior state), but not when we rejoined a server that kept
 running; see `angelia-client-persistent-server'.")
 
+(defvar angelia-client-rejoin-functions nil
+  "Functions called with HOST after returning to a server that kept running.")
+
 (defvar angelia-client--links)          ; see "Trouble with a host"
 
 (defvar angelia-client--disconnecting (make-hash-table :test #'equal)
@@ -509,6 +512,17 @@ hides a short interruption; after that, requests fail at once."
         (angelia-client--set-link-state host 'reconnecting)
         (angelia-client--await-recovery host link))))
      (t (angelia-client--await-recovery host link)))))
+
+(defun angelia-client--retry (host)
+  "Look for HOST in the background again if that was given up; do not wait."
+  (let ((link (gethash host angelia-client--links)))
+    (when (and link angelia-client-auto-reconnect
+               (> angelia-client-reconnect-max-attempts 0)
+               (eq (angelia-client--link-state link) 'down)
+               (> (- (float-time) (or (angelia-client--link-failed-at link) 0)) 5))
+      (setf (angelia-client--link-tries link) 0)
+      (angelia-client--set-link-state host 'reconnecting)
+      (angelia-client--schedule-attempt host 0))))
 
 (defun angelia-client--await-recovery (host link)
   "Wait briefly, once per LINK, for HOST to come back; return its connection."
@@ -991,6 +1005,7 @@ not know: requests that were under way when the link failed opened those."
     (setf (angelia-client--conn-early conn) nil)
     (when (and prior (not rejoined))
       (angelia-client--end-lost-sessions prior))
+    (when rejoined (run-hook-with-args 'angelia-client-rejoin-functions host))
     ;; Let dependents (e.g. file-notify watch re-registration) react to a fresh
     ;; server.  One that we rejoined still has everything.  This variable is a
     ;; public extension point, so errors are contained per function: a broken
@@ -1079,6 +1094,10 @@ Also ends a server that would outlive the connection."
             (error (angelia-client--log-error "disconnect/jsonrpc-shutdown" err)))
           (angelia-client--close-conn conn)
           (remhash host angelia-client--connections))
+      ;; While there is trouble with the host, they belong to the lost connection.
+      (let* ((link (gethash host angelia-client--links))
+             (last (or conn (and link (angelia-client--link-prior link)))))
+        (when last (angelia-client--end-lost-sessions last)))
       (angelia-client--forget-master host)
       (remhash host angelia-client--disconnecting)
       ;; Not through `--set-link-state', which would say the host is back.
@@ -1567,5 +1586,6 @@ logged from the wrapping callbacks rather than a body wrap)."
 ;; angelia-client-files requires angelia-client, so angelia-client must be in
 ;; `features' before the sub-file is loaded.
 (require 'angelia-client-files)
+(require 'angelia-client-vterm)
 
 ;;; angelia-client.el ends here

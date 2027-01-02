@@ -75,12 +75,16 @@ Keepalive makes ssh notice a dead link instead of waiting on it for ever."
        (or (null (angelia-client--master-process master))
            (process-live-p (angelia-client--master-process master)))))
 
-(defun angelia-client--ssh-argv (host command)
+(defun angelia-client--ssh-argv (host command &optional tty)
   "Return the argv that runs COMMAND, a string for the remote shell, on HOST.
-Reuses HOST's shared login when there is one."
+Reuses HOST's shared login when there is one.  With TTY, COMMAND gets a terminal
+on HOST that takes its size from the local one ssh runs on."
   (let ((master (gethash host angelia-client--masters)))
     (append (list angelia-client-ssh-program)
             (angelia-client--ssh-options)
+            ;; No escape character, or ssh would keep a `~' typed at the start of
+            ;; a line.  At LogLevel INFO it says goodbye in the terminal.
+            (when tty (list "-tt" "-e" "none" "-o" "LogLevel=ERROR"))
             (when (and (angelia-client--master-live-p master)
                        (angelia-client--master-socket-of master))
               (list "-o" "ControlMaster=no"

@@ -487,10 +487,19 @@ CONN is the connection context, passed verbatim to every handler."
 ;; ---------------------------------------------------------------------------
 ;; Process filter (binds stdin bytes -> dispatch).
 
+(defun angelia-server--hide-typing (output)
+  "Return OUTPUT, raw input, without what was typed in terminals, for the log.
+People type passwords there."
+  (if (string-match-p "\"proc/input\"" output)
+      (replace-regexp-in-string "\"data\":\"[^\"]*" "\"data\":\"(hidden)"
+                                output t t)
+    output))
+
 (defun angelia-server--make-filter (conn)
   "Return a process filter that consumes stdin bytes for CONN."
   (lambda (proc output)
-    (angelia-server--log "stdin: %s" (angelia-server--truncate output 500))
+    (angelia-server--log "stdin: %s" (angelia-server--truncate
+                                      (angelia-server--hide-typing output) 500))
     (setq angelia-server--inbuf (concat angelia-server--inbuf output))
     (let (extracted)
       (condition-case err
@@ -551,13 +560,14 @@ CONN is the connection context, passed verbatim to every handler."
     h))
 
 (defun angelia-server--builtin-version (_conn _params)
-  "Reply with the server source SHA1, Emacs version, PID, shell and home."
+  "Reply with the server source SHA1, Emacs version, PID, shell, home and host name."
   (let ((h (make-hash-table :test #'equal)))
     (puthash "sha1" (or angelia-server--source-sha1 :null) h)
     (puthash "emacs_version" emacs-version h)
     (puthash "pid" (emacs-pid) h)
     (puthash "shell" (or (getenv "SHELL") "") h)
     (puthash "home" (expand-file-name "~") h)
+    (puthash "hostname" (or (system-name) "") h)
     h))
 
 (defun angelia-server--builtin-path-index (_conn _params)
@@ -2166,6 +2176,9 @@ so such builds poll; see `angelia-server--file-watch'."
   "Set up what every kind of server needs."
   (setq create-lockfiles nil            ; lock files of our own uploads are noise
         read-process-output-max (* 1024 1024) ; the default is 4 KB per read
+        ;; Or Emacs waits 10 ms and more after every read that is not full, which
+        ;; with this size and a terminal (4 KB at a time) is every read.
+        process-adaptive-read-buffering nil
         angelia-server--start-time (current-time)
         angelia-server--inbuf (unibyte-string)
         angelia-server--quit-flag nil

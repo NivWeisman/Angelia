@@ -927,28 +927,35 @@ one; `exec-path', which every search starts with, fetches it."
 (add-hook 'angelia-client-after-connect-functions
           #'angelia-client-files--forget-host)
 
+(defun angelia-client-files--wants-tty-p (args)
+  "Return non-nil when ARGS, a `make-process' plist, ask for a terminal.
+A separate stderr needs pipes: a remote terminal has only one stream."
+  (let ((type (plist-get args :connection-type)))
+    (and (not (plist-get args :stderr))
+         (pcase type
+           ('nil process-connection-type)
+           (`(,in . ,out) (and (eq in 'pty) (eq out 'pty)))
+           (_ (eq type 'pty))))))
+
 (defun angelia-client-files--make-process (host remote-dir args)
   "Implement `make-process' for REMOTE-DIR on HOST; ARGS is its keyword plist.
 Runs the command over an ssh session of its own, so the caller gets a real process whose
-status, input and signals work.  This is what lsp-mode's own clients use."
-  (let* ((quote-arg (lambda (s)
-                      (replace-regexp-in-string
-                       "\\\\?'" "\"$(printf \"\\\\047\")\""
-                       (shell-quote-argument s) t t)))
-         (dir (if (string-match "\\`\\(~[^/]*\\)\\(.*\\)" remote-dir)
-                  (concat (match-string 1 remote-dir)
-                          (funcall quote-arg (match-string 2 remote-dir)))
-                (funcall quote-arg remote-dir)))
-         (command (mapconcat quote-arg (plist-get args :command) " "))
-         (default-directory temporary-file-directory)
-         (args (copy-sequence args)))
-    (setq args (plist-put args :command
-                          (angelia-client--ssh-argv
-                           host (angelia-client--login-wrap-any
-                                 host (format "cd %s && exec %s" dir command)))))
-    (setq args (plist-put args :connection-type 'pipe))
-    (setq args (plist-put args :file-handler nil))
-    (apply #'make-process args)))
+status, input and signals work.  This is what lsp-mode's own clients use.  For
+commands that want a terminal, see `angelia-client--make-tty-process'."
+  (if (angelia-client-files--wants-tty-p args)
+      (angelia-client--make-tty-process host remote-dir args)
+    (let* ((command (mapconcat #'angelia-client--quote-arg
+                               (plist-get args :command) " "))
+           (dir (angelia-client--quote-dir remote-dir))
+           (default-directory temporary-file-directory)
+           (args (copy-sequence args)))
+      (setq args (plist-put args :command
+                            (angelia-client--ssh-argv
+                             host (angelia-client--login-wrap-any
+                                   host (format "cd %s && exec %s" dir command)))))
+      (setq args (plist-put args :connection-type 'pipe))
+      (setq args (plist-put args :file-handler nil))
+      (apply #'make-process args))))
 
 (defun angelia-client-files--take (list count)
   "Return the first COUNT elements of LIST, or LIST when COUNT is not a count.

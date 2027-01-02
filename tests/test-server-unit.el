@@ -159,6 +159,14 @@
     (should (eq (gethash "pong" result) t))
     (should (stringp (gethash "timestamp" result)))))
 
+(ert-deftest test-server-log-hides-typing ()
+  "What is typed in terminals, such as a password, stays out of the log."
+  (let ((typed "{\"method\":\"proc/input\",\"params\":{\"session\":\"s-1\",\"data\":\"c2VjcmV0\"}}")
+        (other "{\"method\":\"file/write\",\"params\":{\"data\":\"c2VjcmV0\"}}"))
+    (should-not (string-match-p "c2VjcmV0" (angelia-server--hide-typing typed)))
+    (should (string-match-p "s-1" (angelia-server--hide-typing typed)))
+    (should (equal other (angelia-server--hide-typing other)))))
+
 (ert-deftest test-server-builtin-version ()
   "`server/version' replies with sha1, emacs_version, and pid."
   (let* ((conn (angelia-server--conn-create))
