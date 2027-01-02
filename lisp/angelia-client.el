@@ -1389,6 +1389,9 @@ once: its events will never come."
   "Counts events that may have changed remote files.
 Answers cached under an older generation are stale.")
 
+(defvar angelia-client--read-only nil
+  "Non-nil while requests are made for a command that changes no files.")
+
 (defun angelia-client--note-change ()
   "Record that remote files may have changed, which invalidates cached answers."
   (cl-incf angelia-client--generation))
@@ -1404,8 +1407,9 @@ answer came, and a plain `jsonrpc-error' when the server answered with one."
   (when angelia-client--exiting
     (signal 'angelia-client-connection-lost (list "Emacs is exiting")))
   (let* ((proc (angelia-client--conn-process conn))
-         (mutates (not (memq (if (stringp method) (intern method) method)
-                             angelia-client--idempotent-methods)))
+         (mutates (not (or angelia-client--read-only
+                           (memq (if (stringp method) (intern method) method)
+                                 angelia-client--idempotent-methods))))
          (state nil) (value nil))
     (when mutates (angelia-client--note-change))
     (unless (angelia-client--conn-asked conn)

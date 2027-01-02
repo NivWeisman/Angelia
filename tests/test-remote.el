@@ -184,6 +184,102 @@ inner request is still waiting for its own."
           (angelia-client-connect angelia-tests--remote-host))))))
 
 ;; ---------------------------------------------------------------------------
+;; Round trips.  Each request costs one on a slow link.
+
+(defun angelia-tests--git-dir (dir)
+  "Make DIR on the test host a repository with src/{a,b}.txt committed."
+  (angelia-tests--sh
+   (format (concat "cd %s && git init -q . && mkdir src && echo 1 > src/a.txt"
+                   " && echo 1 > src/b.txt && git add . && git -c user.name=t"
+                   " -c user.email=t@example.com commit -qm x && echo 2 > src/b.txt"
+                   " && echo new > src/new.txt")
+           dir)))
+
+(ert-deftest test-remote-open-and-save-take-few-requests ()
+  "Opening and saving a file in a git repository does not ask one by one."
+  (angelia-tests--in-remote-dir dir
+    (skip-unless (equal "yes" (angelia-tests--sh "command -v git >/dev/null && echo yes || :")))
+    (angelia-tests--git-dir dir)
+    (let ((url (angelia-tests--url (concat dir "/src/a.txt"))) buf)
+      (unwind-protect
+          (progn
+            (should (<= (length (angelia-tests--count-requests
+                                 (setq buf (find-file-noselect url))))
+                        4))
+            (with-current-buffer buf
+              (should (string-prefix-p " Git" vc-mode))
+              (insert "x")
+              (should (<= (length (angelia-tests--count-requests (save-buffer))) 4))
+              (should (eq 'edited (vc-state buffer-file-name)))))
+        (when buf (kill-buffer buf))))))
+
+(ert-deftest test-remote-version-control-state ()
+  "Results that were sent ahead belong to the right file and are up to date."
+  (angelia-tests--in-remote-dir dir
+    (skip-unless (equal "yes" (angelia-tests--sh "command -v git >/dev/null && echo yes || :")))
+    (angelia-tests--git-dir dir)
+    (pcase-dolist (`(,name ,state) '(("a.txt" up-to-date) ("b.txt" edited)
+                                     ("new.txt" nil) ("a.txt" up-to-date)))
+      (angelia-tests--visiting (angelia-tests--url (concat dir "/src/" name))
+        (should (eq state (and (vc-backend buffer-file-name)
+                               (vc-state buffer-file-name))))))
+    ;; A commit behind our back shows when the file is opened again.
+    (angelia-tests--sh (format "cd %s && git checkout -q -b other" dir))
+    (angelia-tests--visiting (angelia-tests--url (concat dir "/src/a.txt"))
+      (should (string-match-p "other" vc-mode)))))
+
+(ert-deftest test-remote-files-near-an-opened-one ()
+  "What the client concludes about files near an opened one is true."
+  (angelia-tests--in-remote-dir dir
+    (angelia-tests--sh
+     (format (concat "cd %s && mkdir -p p/.git p/sub p/.Odd && ln -s .git p/.editorconfig"
+                     " && ln -s nowhere p/.projectile && echo x > p/sub/f")
+             dir))
+    (let ((url (lambda (name) (angelia-tests--url (concat dir "/p/" name)))))
+      (angelia-tests--visiting (funcall url "sub/f")
+        (should-not
+         (angelia-tests--count-requests
+          (should (file-directory-p (funcall url ".git")))
+          (should (file-directory-p (funcall url ".git/")))
+          (should (file-directory-p (funcall url ".editorconfig")))
+          (should (equal ".git" (file-symlink-p (funcall url ".editorconfig"))))
+          (should-not (file-exists-p (funcall url "sub/.git")))
+          (should-not (file-exists-p (funcall url "sub/CVS/Entries")))
+          (should-not (file-attributes (funcall url ".bzr/checkout/format")))
+          (should-not (file-readable-p (funcall url ".dir-locals.el")))
+          (should-not (file-exists-p (funcall url ".projectile")))))
+        ;; These are not for the client to decide.
+        (should
+         (equal '(file/stat file/stat file/stat)
+                (angelia-tests--count-requests
+                 (should (file-writable-p (funcall url ".bzr")))
+                 (should-not (file-exists-p (funcall url "other")))
+                 (should-not (file-exists-p (funcall url ".odd"))))))
+        ;; Our own changes count at once.
+        (make-directory (funcall url "sub/.git"))
+        (should (file-exists-p (funcall url "sub/.git")))
+        ;; So do those of a command.
+        (let ((default-directory (funcall url "")))
+          (process-file "mkdir" nil nil nil ".bzr"))
+        (should (file-exists-p (funcall url ".bzr")))))))
+
+(ert-deftest test-remote-similar-files-are-not-the-same ()
+  "Two files of equal size and time are visited in two buffers."
+  (angelia-tests--in-remote-dir dir
+    (angelia-tests--sh
+     (format (concat "cd %s && echo a > a && echo b > b && ln a hard"
+                     " && touch -t 202601010101.01 a b")
+             dir))
+    (angelia-tests--visiting (angelia-tests--url (concat dir "/a"))
+      (let ((a buf))
+        (angelia-tests--visiting (angelia-tests--url (concat dir "/b"))
+          (should-not (eq a buf))
+          (should (equal "b\n" (buffer-string))))
+        ;; The same file under another name is recognized.
+        (angelia-tests--visiting (angelia-tests--url (concat dir "/hard"))
+          (should (eq a buf)))))))
+
+;; ---------------------------------------------------------------------------
 ;; File contents.
 
 (ert-deftest test-remote-create-new-file ()

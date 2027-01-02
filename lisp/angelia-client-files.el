@@ -14,6 +14,7 @@
 (require 'subr-x)
 (require 'angelia-client)
 (require 'angelia-client-proc)
+(require 'angelia-client-git)
 ;; `filenotify' gives us `file-notify-callback', the entry point that feeds
 ;; remote change events back into Emacs's watch machinery (auto-revert, etc.).
 (require 'filenotify)
@@ -138,8 +139,13 @@ whose handler arg is the descriptor, not a path.")
 
 (defun angelia-client-files--content-mtime (host remote)
   "Ask for the mtime of REMOTE on HOST, following symlinks; nil if missing."
-  (let ((ns (plist-get (angelia-client-files--stat host remote 'fresh)
-                       :content_mtime_ns)))
+  (let ((ns (plist-get
+             (angelia-client-files--stat
+              host remote 'fresh
+              ;; A save comes next, and asks about the directory as well.
+              (when-let ((dir (car (angelia-client-files--directories-above remote))))
+                (angelia-client-files--params "dirs" (vector dir))))
+             :content_mtime_ns)))
     (and ns (cons ns 1000000000))))
 
 (defun angelia-client-files--verify-visited-modtime (buffer)
@@ -439,15 +445,19 @@ No file handler may act on it a second time, and it needs no lock file."
          (default-directory temporary-file-directory))
      ,@body))
 
-(defun angelia-client-files--fetch (host remote local &optional limit)
+(defun angelia-client-files--fetch (host remote local &optional limit near)
   "Copy REMOTE on HOST into the local file LOCAL; return REMOTE's attributes.
-LIMIT, when non-nil, stops after that many bytes."
+LIMIT, when non-nil, stops after that many bytes.  NEAR means that a buffer is
+going to visit REMOTE, so that Emacs will ask about the files near it."
   (let* ((conn (angelia-client-connection host))
          (params (angelia-client-files--params "path" remote))
          chunks ended failed attrs)
     (when limit (puthash "limit" limit params))
+    (when (and near (> angelia-client-files-cache-seconds 0))
+      (puthash "near" (angelia-client-files--near-params remote) params))
     (let* ((result (angelia-client-call host 'file/read params))
            (session (plist-get result :session)))
+      (angelia-client-files--learn-near host (plist-get result :near))
       (setq attrs (angelia-client-files--attrs-from-wire (plist-get result :attrs))
             ;; The call may have reconnected.
             conn (angelia-client-connection host))
@@ -500,18 +510,21 @@ Emacs itself then inserts, so decoding, REPLACE and markers behave as usual."
     (barf-if-buffer-read-only)
     (condition-case err
         (angelia-client-files--with-temp-file local filename
-          (let* ((attrs (angelia-client-files--fetch host remote local end))
-                 (result
-                  (let ((file-coding-system-alist
-                         (angelia-client-files--coding-alist filename local)))
-                    (angelia-client-files--with-local-io
-                      (insert-file-contents local visit beg end replace)))))
-            (when visit (angelia-client-files--mark-visited filename attrs))
-            (list filename (cadr result))))
+                                              (let* ((attrs (angelia-client-files--fetch host remote local end visit))
+                                                     (result
+                                                      (let ((file-coding-system-alist
+                                                             (angelia-client-files--coding-alist filename local)))
+                                                        (angelia-client-files--with-local-io
+                                                         (insert-file-contents local visit beg end replace)))))
+                                                (when visit (angelia-client-files--mark-visited filename attrs))
+                                                (list filename (cadr result))))
       (jsonrpc-error
        ;; Visiting a file that does not exist yet: the buffer visits it all the
        ;; same, and `find-file' turns the error into "(New file)".
        (when (and visit (eq 'file-missing (angelia-client-files--error-kind err)))
+         (when (> angelia-client-files-cache-seconds 0)
+           (angelia-client-files--stat host remote 'fresh
+                                       (angelia-client-files--near-params remote)))
          (angelia-client-files--mark-visited filename nil))
        (signal (car err) (cdr err))))))
 
@@ -608,31 +621,35 @@ order even though several are on the way at once."
 APPEND adds them to the end instead.  Small contents take one request, larger
 ones the `file/write-open' -> `file/write-chunk' -> `file/write-finish' flow."
   (let ((chunk-size angelia-client-files--write-chunk-size)
-        (params (angelia-client-files--params "path" remote)))
+        (params (angelia-client-files--params "path" remote))
+        result)
     (when append (puthash "append" t params))
-    (angelia-client-files--attrs-from-wire
-     (plist-get
-      (if (<= (length bytes) chunk-size)
-          (progn
-            (puthash "data" (base64-encode-string bytes t) params)
-            (angelia-client-call host 'file/write params
-                                 angelia-client-files--io-timeout))
-        (puthash "size" (length bytes) params)
-        (let ((session (angelia-client-open-session
-                        host 'file/write-open params #'ignore
-                        :timeout angelia-client-files--io-timeout))
-              done)
-          (unwind-protect
-              (progn
-                (angelia-client-files--send-chunks host session bytes)
-                (prog1 (angelia-client-call
-                        host 'file/write-finish
-                        (angelia-client-files--params "session" session)
-                        angelia-client-files--io-timeout)
-                  (setq done t)))
-            ;; Also on C-g, so the server drops its half-written temp file.
-            (unless done (angelia-client-close-session host session)))))
-      :attrs))))
+    (setq
+     result
+     (if (<= (length bytes) chunk-size)
+         (progn
+           (puthash "data" (base64-encode-string bytes t) params)
+           (angelia-client-call host 'file/write params
+                                angelia-client-files--io-timeout))
+       (puthash "size" (length bytes) params)
+       (let ((session (angelia-client-open-session
+                       host 'file/write-open params #'ignore
+                       :timeout angelia-client-files--io-timeout))
+             done)
+         (unwind-protect
+             (progn
+               (angelia-client-files--send-chunks host session bytes)
+               (prog1 (angelia-client-call
+                       host 'file/write-finish
+                       (angelia-client-files--params "session" session)
+                       angelia-client-files--io-timeout)
+                 (setq done t)))
+           ;; Also on C-g, so the server drops its half-written temp file.
+           (unless done (angelia-client-close-session host session))))))
+    ;; Emacs asks about the file it has just saved.
+    (angelia-client-files--cache-put angelia-client-files--stat-cache
+                                     (cons host remote) (plist-get result :stat))
+    (angelia-client-files--attrs-from-wire (plist-get result :attrs))))
 
 (defun angelia-client-files--write-region (host remote args)
   "Implement `write-region' for REMOTE on HOST.
@@ -698,31 +715,149 @@ whether a file changed on disk before a save, always ask the server.  0 disables
 (defvar angelia-client-files--stat-cache (make-hash-table :test #'equal)
   "Map (HOST . REMOTE) to (GENERATION TIME . STAT).")
 
-(defun angelia-client-files--stat (host remote &optional fresh)
+;; What lies near an opened file.  Opening one makes Emacs look for version control
+;; and project files in every directory above it, mostly in vain.  The reply to
+;; the read therefore brings the directories' status and the names of the files
+;; of that kind in them, from which the client can tell that others are missing.
+
+(defconst angelia-client-files--near-regexp
+  (concat "\\`\\(?:\\.\\|s\\.\\|"
+          (regexp-opt '("CVS" "RCS" "SCCS" "GNUmakefile" "Makefile" "makefile"
+                        "CMakeLists.txt" "compile_commands.json" "Cargo.toml"
+                        "package.json" "tsconfig.json" "go.mod" "pyproject.toml"
+                        "setup.py" "flake.nix" "build.gradle" "pom.xml"))
+          "\\'\\)\\|,v\\'")
+  "Names that Emacs looks for near an opened file.
+Only files with such names are ever assumed to be missing because a directory
+does not list them: some directories, like those of an automounter, list less
+than they hold.")
+
+(defconst angelia-client-files--near-names
+  [".git" ".hg" ".svn" ".bzr" "CVS" "RCS" "SCCS" ".dir-locals.el"
+   ".dir-locals-2.el" ".editorconfig" ".projectile" ".project"]
+  "Names near an opened file whose status is fetched along with it.")
+
+(defvar angelia-client-files--near-cache (make-hash-table :test #'equal)
+  "Map (HOST . DIRECTORY) to (GENERATION TIME . NAMES).
+NAMES has the downcased names in DIRECTORY that match
+`angelia-client-files--near-regexp' as keys.")
+
+(defun angelia-client-files--directories-above (remote)
+  "Return the directories above the file REMOTE, nearest first."
+  (let (dirs parent)
+    (while (and (setq parent (file-name-directory
+                              (directory-file-name remote)))
+                (not (equal parent remote)))
+      (setq remote parent)
+      (push (directory-file-name remote) dirs))
+    (nreverse dirs)))
+
+(defun angelia-client-files--near-params (remote)
+  "Return the `near' parameter for opening REMOTE."
+  (angelia-client-files--params
+   "dirs" (vconcat (angelia-client-files--directories-above remote))
+   "regexp" angelia-client-files--near-regexp
+   "names" angelia-client-files--near-names))
+
+(defun angelia-client-files--cache-put (table key value)
+  "Store VALUE, which was just received, under KEY in TABLE."
+  (when (> (hash-table-count table) 5000) (clrhash table))
+  (puthash key (cons angelia-client--generation (cons (float-time) value)) table)
+  value)
+
+(defun angelia-client-files--cache-get (table key)
+  "Return (VALUE) if TABLE has one under KEY that is still good."
+  (let ((hit (gethash key table)))
+    (and hit
+         (eql (car hit) angelia-client--generation)
+         (< (- (float-time) (cadr hit)) angelia-client-files-cache-seconds)
+         (list (cddr hit)))))
+
+(defun angelia-client-files--learn-near (host near)
+  "Remember what NEAR, from a reply of HOST, says about directories."
+  (seq-doseq (entry near)
+    (let* ((dir (plist-get entry :dir))
+           (prefix (file-name-as-directory dir))
+           (names (plist-get entry :names)))
+      (angelia-client-files--cache-put angelia-client-files--stat-cache
+                                       (cons host dir) (plist-get entry :stat))
+      (when names
+        (let ((set (make-hash-table :test #'equal)))
+          ;; Some file systems ignore case.
+          (seq-doseq (name names) (puthash (downcase name) t set))
+          (angelia-client-files--cache-put angelia-client-files--near-cache
+                                           (cons host dir) set))
+        (cl-loop for (name stat) on (plist-get entry :stats) by #'cddr
+                 do (angelia-client-files--cache-put
+                     angelia-client-files--stat-cache
+                     (cons host (concat prefix (substring (symbol-name name) 1)))
+                     stat))))))
+
+(defun angelia-client-files--known-missing-p (host remote)
+  "Return non-nil when REMOTE or a directory above it is known to be missing.
+Costs no request."
+  (and (not (string-match-p "//\\|/\\.\\.?\\(/\\|\\'\\)" remote))
+       (let ((file (directory-file-name remote))
+             (case-fold-search nil)
+             missing dir)
+         (while (and (not missing)
+                     (setq dir (file-name-directory file))
+                     (not (equal dir file)))
+           (let* ((name (file-name-nondirectory file))
+                  (known (angelia-client-files--cache-get
+                          angelia-client-files--near-cache
+                          (cons host (directory-file-name dir)))))
+             (setq missing (and known
+                                ;; Accents can be spelled in more than one way.
+                                (string-match-p "\\`[[:ascii:]]+\\'" name)
+                                (string-match-p angelia-client-files--near-regexp
+                                                name)
+                                (not (gethash (downcase name) (car known))))
+                   file (directory-file-name dir))))
+         missing)))
+
+(defun angelia-client-files--stat-cached (host remote)
+  "Return (STAT) when the status of REMOTE on HOST is known already."
+  (or (angelia-client-files--cache-get angelia-client-files--stat-cache
+                                       (cons host remote))
+      ;; "dir/" is the same as "dir", unless that is a symbolic link.
+      (and (string-match-p "[^/]/\\'" remote)
+           (let ((hit (angelia-client-files--cache-get
+                       angelia-client-files--stat-cache
+                       (cons host (directory-file-name remote)))))
+             (and (equal "directory"
+                         (plist-get (plist-get (car hit) :attrs) :type))
+                  hit)))
+      (and (angelia-client-files--known-missing-p host remote)
+           (list '(:attrs :null :assumed t)))))
+
+(defun angelia-client-files--stat (host remote &optional fresh near)
   "Return the `file/stat' plist for REMOTE on HOST.
-FRESH bypasses the cache.  Signals when the server cannot be reached: \"no
-answer\" must never look like \"no such file\"."
-  (let* ((key (cons host remote))
-         (hit (gethash key angelia-client-files--stat-cache)))
-    (if (and hit (not fresh)
-             (eql (car hit) angelia-client--generation)
-             (< (- (float-time) (cadr hit)) angelia-client-files-cache-seconds))
-        (cddr hit)
-      (let ((stat (angelia-client-call
-                   host 'file/stat (angelia-client-files--params "path" remote))))
-        (when (> (hash-table-count angelia-client-files--stat-cache) 5000)
-          (clrhash angelia-client-files--stat-cache))
-        (puthash key (cons angelia-client--generation (cons (float-time) stat))
-                 angelia-client-files--stat-cache)
-        stat))))
+FRESH bypasses the cache.  NEAR, when non-nil, is sent along as the parameter of
+that name.  Signals when the server cannot be reached: \"no answer\" must never
+look like \"no such file\"."
+  (let ((hit (and (not fresh) (angelia-client-files--stat-cached host remote))))
+    (if hit
+        (car hit)
+      (let ((params (angelia-client-files--params "path" remote)))
+        (when near (puthash "near" near params))
+        (let ((stat (angelia-client-call host 'file/stat params)))
+          (angelia-client-files--learn-near host (plist-get stat :near))
+          (angelia-client-files--cache-put angelia-client-files--stat-cache
+                                           (cons host remote) stat))))))
 
 (defun angelia-client-files--stat-p (host remote key &optional fresh)
   "Return t when KEY (e.g. `:exists') is true in the status of REMOTE on HOST."
-  (eq t (plist-get (angelia-client-files--stat host remote fresh) key)))
+  (let ((stat (angelia-client-files--stat host remote fresh)))
+    ;; Whether a missing file could be created depends on its directory.
+    (when (and (eq key :writable) (plist-get stat :assumed))
+      (setq stat (angelia-client-files--stat host remote 'fresh)))
+    (eq t (plist-get stat key))))
 
-(defun angelia-client-files--attrs-from-wire (a &optional id-format)
+(defun angelia-client-files--attrs-from-wire (a &optional id-format host)
   "Convert the attribute plist A from the server to `file-attributes' form.
-ID-FORMAT is as for `file-attributes'."
+ID-FORMAT is as for `file-attributes'.  HOST becomes part of the device, because
+`find-file' takes two files of the same inode and device for one."
   (when (and a (not (eq a :null)))
     (let ((mtime (cons (plist-get a :mtime_ns) 1000000000))
           (strings (eq id-format 'string)))
@@ -734,14 +869,16 @@ ID-FORMAT is as for `file-attributes'."
             (or (and (not strings) (plist-get a :gid_number)) (plist-get a :gid) 0)
             mtime mtime
             (cons (plist-get a :ctime_ns) 1000000000)
-            (plist-get a :size) (plist-get a :mode) nil 0 0))))
+            (plist-get a :size) (plist-get a :mode) nil
+            (string-to-number (or (plist-get a :inode) "0"))
+            (cons host (plist-get a :device))))))
 
 (defun angelia-client-files--file-attributes (host remote &optional fresh id-format)
   "Return REMOTE's attributes on HOST like `file-attributes', or nil if absent.
 FRESH bypasses the cache; ID-FORMAT is as for `file-attributes'."
   (angelia-client-files--attrs-from-wire
    (plist-get (angelia-client-files--stat host remote fresh) :attrs)
-   id-format))
+   id-format host))
 
 ;; ---------------------------------------------------------------------------
 ;; Remote PATH.  `executable-find' tries every PATH directory for every program
@@ -922,7 +1059,7 @@ ARGS is (DIRECTORY &optional FULL MATCH NOSORT ID-FORMAT COUNT)."
      (lambda (e)
        (let ((name (plist-get e :name)))
          (cons (if full (concat dir name) name)
-               (angelia-client-files--attrs-from-wire e (nth 4 args)))))
+               (angelia-client-files--attrs-from-wire e (nth 4 args) host))))
      sorted)))
 
 (defun angelia-client-files--completions (host remote file)
@@ -1029,9 +1166,15 @@ ARGS is (PROGRAM &optional INFILE BUFFER DISPLAY &rest CMDARGS)."
          (dest (angelia-client-files--resolve-bufferspec buffer))
          (out-buf (car dest))
          (err-dest (cdr dest))
-         (result (angelia-client--exec host (cons program cmdargs)
-                                       :cwd remote-dir
-                                       :stdin stdin))
+         (argv (cons program cmdargs))
+         (angelia-client--read-only
+          (or (not process-file-side-effects)
+              (angelia-client-git--query-p argv)))
+         (result (or (and (null stdin) (angelia-client-git--take host remote-dir argv))
+                     (progn
+                       (angelia-client-git--run-ahead host remote-dir argv)
+                       (angelia-client--exec host argv
+                                             :cwd remote-dir :stdin stdin))))
          (exit (plist-get result :exit))
          (signal (plist-get result :signal))
          (stdout (plist-get result :stdout))

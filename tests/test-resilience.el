@@ -99,6 +99,7 @@
   "A link that is up but dead does not hold Emacs for long."
   (angelia-tests--res dir
     (let ((angelia-client-silence-limit 2)
+          (angelia-client-files-cache-seconds 0) ; every question is a request
           (angelia-client-recovery-wait 1)
           (url (angelia-tests--res-url dir))
           (login (symbol-function 'angelia-client--start-master))
@@ -132,6 +133,7 @@
   "When a silent link answers again, it is kept."
   (angelia-tests--res dir
     (let ((angelia-client-silence-limit 2)
+          (angelia-client-files-cache-seconds 0) ; every question is a request
           (url (angelia-tests--res-url dir))
           (pid nil) master)
       (setq pid (progn (file-directory-p url) (angelia-tests--res-server-pid)))
