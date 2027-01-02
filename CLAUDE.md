@@ -15,6 +15,7 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - `lisp/angelia-client-files.el` — `file-name-handler-alist` entry for `/@angelia:HOST:/path`.
 - `lisp/angelia-client-config.el` — optional: deploy + load a dedicated server config file (`angelia-server-config-file`) into the `--batch -Q` backend for custom methods / projects / LSP declarations. Re-applied on reconnect via `angelia-client-after-connect-functions`.
 - `lisp/angelia-client-vterm.el` — what vterm needs beyond a pty: remote shell, directory tracking, copy mode.
+- `lisp/angelia-client-git.el` — sends the git commands VC is about to run ahead of time, in one go.
 - `lisp/tempus.el` — standalone, zero-dependency timing utility (`tempus-measure`). Canonical source; the server **inlines** an equivalent copy in `angelia-server.el` (single-file deploy, see Tempus rule below).
 - `tests/test-server-unit.el` (Layer 0) — no SSH.
 - `tests/test-transport.el` (Layer 1) — SSH localhost.
@@ -42,6 +43,8 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 ## Requests and waiting
 
 - **Never call `jsonrpc-request`.** Send with `angelia-client--request` (or `angelia-client-call`) and wait with `angelia-client--wait-until` / `--await-session`. `jsonrpc-request` leaves its wait with a `throw`, which loses nested requests and any event behind the reply. User callbacks go through `angelia-client--defer`, never straight from the process filter.
+- **Count round trips.** Each request costs one on a slow link; `test-remote-open-and-save-take-few-requests` guards opening and saving. Ask for related answers with `near` (see `angelia-server--add-near`). Only names matching `angelia-client-files--near-regexp` may be concluded missing without asking.
+- **Commands that change nothing** bind `process-file-side-effects` to nil (or are listed in `angelia-client-git--queries`), so that cached answers stay valid.
 - **"No answer" is never "no such file".** Existence and attribute checks signal when the host cannot be reached. Checks that protect data (change on disk, missing file) pass `fresh` to `angelia-client-files--stat`.
 - **Bind `default-directory` to a local directory** around anything that starts a local process such as ssh; from a remote one Emacs asks the file handler, which connects, which starts ssh.
 

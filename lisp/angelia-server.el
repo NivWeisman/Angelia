@@ -778,6 +778,9 @@ METHOD is the calling method name (for error reporting only)."
     (puthash "ctime_ns" (angelia-server--time-ns
                          (file-attribute-status-change-time attrs)) h)
     (puthash "nlink" (file-attribute-link-number attrs) h)
+    ;; Strings, because JSON numbers may be too small for them.
+    (puthash "inode" (format "%S" (file-attribute-inode-number attrs)) h)
+    (puthash "device" (format "%S" (file-attribute-device-number attrs)) h)
     (puthash "uid" (file-attribute-user-id attrs) h)
     (puthash "gid" (file-attribute-group-id attrs) h)
     (when (stringp (car attrs)) (puthash "target" (car attrs) h))
@@ -787,13 +790,12 @@ METHOD is the calling method name (for error reporting only)."
   "Return TIME as integer nanoseconds since the epoch."
   (car (time-convert time 1000000000)))
 
-(defun angelia-server--file-stat (_conn params)
-  "Answer every existence and permission question about PARAMS->path at once.
+(defun angelia-server--stat-hash (path)
+  "Answer every existence and permission question about PATH at once.
 Returns booleans plus `attrs' (null when the file does not exist).  `attrs'
 describes the link itself for a symlink; the booleans and `content_mtime_ns',
 the mtime a buffer visiting the file has to match, follow it."
-  (let* ((path (angelia-server--require-string-path "file/stat" params))
-         (attrs (file-attributes path 'string))
+  (let* ((attrs (file-attributes path 'string))
          (ids (and attrs (file-attributes path 'integer)))
          (h (make-hash-table :test #'equal)))
     (dolist (probe '(("exists" . file-exists-p)
@@ -819,6 +821,55 @@ the mtime a buffer visiting the file has to match, follow it."
       (puthash "attrs" (or a :null) h))
     h))
 
+(defconst angelia-server--near-max-names 500
+  "Directories with more matching names than this are reported without them.")
+
+(defun angelia-server--add-near (params result)
+  "Add what PARAMS->near asks about other files to RESULT, and return RESULT.
+Opening a file makes Emacs ask about many files around it, which would each be a
+round trip.  The request is {dirs, regexp, names}.  For each of the directories
+DIRS, RESULT->near gets {dir, stat, names, stats}: its own status, the names in
+it that match REGEXP (absent when it cannot be listed), and the status of those
+that are among NAMES."
+  (when-let ((near (gethash "near" params)))
+    (let ((regexp (gethash "regexp" near))
+          (wanted (append (gethash "names" near) nil)))
+      (puthash
+       "near"
+       (vconcat
+        (mapcar
+         (lambda (dir)
+           (let* ((h (make-hash-table :test #'equal))
+                  (full (expand-file-name dir))
+                  (names (if regexp
+                             (condition-case nil
+                                 (directory-files full nil regexp t)
+                               (error 'unknown))
+                           'unknown)))
+             (puthash "dir" dir h)
+             (puthash "stat" (angelia-server--stat-hash full) h)
+             (when (and (listp names)
+                        (<= (length names) angelia-server--near-max-names))
+               (let ((stats (make-hash-table :test #'equal)))
+                 (dolist (name names)
+                   (when (member name wanted)
+                     (puthash name (angelia-server--stat-hash
+                                    (expand-file-name name full))
+                              stats)))
+                 (puthash "names" (vconcat names) h)
+                 (puthash "stats" stats h)))
+             h))
+         (gethash "dirs" near)))
+       result)))
+  result)
+
+(defun angelia-server--file-stat (_conn params)
+  "Return the status of PARAMS->path; see `angelia-server--stat-hash'.
+PARAMS->near is as for `angelia-server--add-near'."
+  (angelia-server--add-near
+   params (angelia-server--stat-hash
+           (angelia-server--require-string-path "file/stat" params))))
+
 (defconst angelia-server--default-chunk-size (* 64 1024)
   "Default chunk size in bytes for streaming reads and writes.")
 
@@ -828,6 +879,7 @@ sequence of `session/event {kind: \"chunk\", data: STR-base64}'
 notifications terminated by `kind: \"end\"'.  Optional `chunk-size'
 overrides `angelia-server--default-chunk-size', and `limit' stops after that
 many bytes.  `attrs' in the reply are those of the file that is being read.
+PARAMS->near is as for `angelia-server--add-near'.
 
 Emission is deferred via `run-at-time' so the JSON-RPC response reaches
 the client BEFORE its chunks do; otherwise the client would receive
@@ -855,6 +907,7 @@ events for a session it has not yet registered a callback for."
       (puthash "session" session result)
       (puthash "size" size result)
       (puthash "attrs" (angelia-server--attrs-hash attrs) result)
+      (angelia-server--add-near params result)
       (let ((offset 0))
         (cl-labels
             ((step ()
@@ -972,7 +1025,7 @@ Returns the target's new attributes as a hash."
 (defun angelia-server--file-write (_conn params)
   "Write PARAMS->data (base64) to PARAMS->path in one request.
 For contents that fit one chunk; larger ones use the `file/write-open' flow.
-Returns {written, attrs}."
+Returns {written, attrs, stat}."
   (let* ((bytes (base64-decode-string (gethash "data" params)))
          (write (angelia-server--begin-write "file/write" params))
          (h (make-hash-table :test #'equal)))
@@ -980,6 +1033,7 @@ Returns {written, attrs}."
         (progn
           (angelia-server--append-bytes bytes (plist-get write :tmp))
           (puthash "attrs" (angelia-server--commit-write write) h)
+          (puthash "stat" (angelia-server--stat-hash (plist-get write :path)) h)
           (puthash "written" (length bytes) h))
       (ignore-errors (delete-file (plist-get write :tmp))))
     h))
@@ -1029,7 +1083,7 @@ Returns `{accepted: N}' where N is the running byte count."
 
 (defun angelia-server--file-write-finish (conn params)
   "Put the tmp file for PARAMS->session into place at its target path.
-Ends the session (emitting `kind: \"end\"') and returns `{written, attrs}'.
+Ends the session (emitting `kind: \"end\"') and returns `{written, attrs, stat}'.
 If the running byte count differs from the declared size, signals an
 error and leaves the tmp file in place for `--cleanup-session' to drop."
   (let* ((session (and (hash-table-p params) (gethash "session" params)))
@@ -1044,6 +1098,7 @@ error and leaves the tmp file in place for `--cleanup-session' to drop."
         (error "file/write-finish: size mismatch (declared=%S written=%S)"
                expected written))
       (puthash "attrs" (angelia-server--commit-write state) h)
+      (puthash "stat" (angelia-server--stat-hash (plist-get state :path)) h)
       (puthash "written" written h)
       ;; tmp is gone; clear it from state so cleanup doesn't try to delete
       ;; the now-renamed target file.

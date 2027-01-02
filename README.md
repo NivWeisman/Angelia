@@ -65,6 +65,10 @@ events), so `auto-revert-mode` and log-tailing work on `/@angelia:` buffers. On
 hosts whose batch Emacs cannot deliver file events (builds without D-Bus
 support), the server polls watched directories every 2 seconds instead.
 
+Opening a file also brings what Emacs asks next: the version control and project
+files in the directories above it, and the state of the file in git. On a link
+with 100 ms round trips that makes a file in a git repository open in about 0.35 s.
+
 Answers about a file's status are reused for `angelia-client-files-cache-seconds`
 (3 by default) unless something changed meanwhile. Checks that protect your data
 always ask the server. Remote edit locks are off by default; see

@@ -398,7 +398,7 @@ unibyte strings; for unbounded output use the async path instead."
        (format "proc/exec %S" argv)
        (lambda () (angelia-client-close-session host session)))
       ;; The command may have changed files after the request was answered.
-      (angelia-client--note-change)
+      (unless angelia-client--read-only (angelia-client--note-change))
       (let ((stdout (apply #'concat (nreverse stdout-acc)))
             (stderr (apply #'concat (nreverse stderr-acc)))
             (code (plist-get exit-info :code)))
