@@ -49,6 +49,13 @@
       (insert content)
       (write-region (point-min) (point-max) path nil 'silent))))
 
+(defun angelia-tests-read-file (path)
+  "Return the bytes of PATH."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally path)
+    (buffer-string)))
+
 ;; ---------------------------------------------------------------------------
 ;; Frame builders (Content-Length-framed JSON-RPC envelopes).
 

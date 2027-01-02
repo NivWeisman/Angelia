@@ -15,6 +15,7 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - `lisp/angelia-client-files.el` — `file-name-handler-alist` entry for `/@angelia:HOST:/path`.
 - `lisp/angelia-client-config.el` — optional: deploy + load a dedicated server config file (`angelia-server-config-file`) into the `--batch -Q` backend for custom methods / projects / LSP declarations. Re-applied on reconnect via `angelia-client-after-connect-functions`.
 - `lisp/angelia-client-git.el` — sends the git commands VC is about to run ahead of time, in one go.
+- `lisp/angelia-client-pipe.el` — local stand-ins for processes of the persistent server, language servers above all.
 - `lisp/tempus.el` — standalone, zero-dependency timing utility (`tempus-measure`). Canonical source; the server **inlines** an equivalent copy in `angelia-server.el` (single-file deploy, see Tempus rule below).
 - `tests/test-server-unit.el` (Layer 0) — no SSH.
 - `tests/test-transport.el` (Layer 1) — SSH localhost.
@@ -41,6 +42,7 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 ## Requests and waiting
 
 - **Never call `jsonrpc-request`.** Send with `angelia-client--request` (or `angelia-client-call`) and wait with `angelia-client--wait-until` / `--await-session`. `jsonrpc-request` leaves its wait with a `throw`, which loses nested requests and any event behind the reply. User callbacks go through `angelia-client--defer`, never straight from the process filter.
+- **A request that changes something carries a key** (`angelia-client--once-methods`), and the server runs each key once (`angelia-server--run`), so `angelia-client-call` can send it again after a drop. Add new changing methods to that list. Direct `angelia-client--request` calls get no such protection.
 - **Count round trips.** Each request costs one on a slow link; `test-remote-open-and-save-take-few-requests` guards opening and saving. Ask for related answers with `near` (see `angelia-server--add-near`). Only names matching `angelia-client-files--near-regexp` may be concluded missing without asking.
 - **Commands that change nothing** bind `process-file-side-effects` to nil (or are listed in `angelia-client-git--queries`), so that cached answers stay valid.
 - **"No answer" is never "no such file".** Existence and attribute checks signal when the host cannot be reached. Checks that protect data (change on disk, missing file) pass `fresh` to `angelia-client-files--stat`.
@@ -55,6 +57,7 @@ ssh runs `angelia-server-relay-main`, which copies bytes to a detached server (`
 - Replies go only to the client that asked: request ids start over with each connection.
 - Events carry `seq` and are kept until `session/ack`; `server/rejoin` sends the missed ones again. Go through `angelia-server--send-session-event`, never write events directly.
 - Memory is bounded by stopping the producing process (SIGSTOP), because Emacs drops the rest of the output of a process that ends while its filter is `t`.
+- `make-process` without a pty, and language servers, get a local stand-in (`angelia-client--make-detached-process`). Its input is numbered by offset and sent again until confirmed. User filters run from `angelia-client--pipe-deliver`, never from the session callback, because they may wait for more output.
 - The direct mode must keep working unchanged; it is the default.
 
 ## Debug-first
@@ -76,4 +79,4 @@ Build strictly in the order in the plan (`/home/vboxuser/.claude/plans/project-e
 
 ## Deferred — do NOT build
 
-LSP proxying, remote PTY/shell, session/stream IDs, process persistence (dtach/screen integration), chunked file transfer. (The user has since asked for the persistent server above.) The async loop + `conn`-to-handlers shape already accommodates them later.
+Remote PTY/shell, session/stream IDs, process persistence (dtach/screen integration), chunked file transfer. (The user has since asked for the persistent server above, and for language servers in it.) The async loop + `conn`-to-handlers shape already accommodates them later.

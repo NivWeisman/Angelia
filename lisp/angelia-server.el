@@ -60,6 +60,11 @@ warning.")
   "This file, for starting a detached server from it.")
 
 (define-error 'angelia-server-protocol-error "Angelia server protocol error")
+(define-error 'angelia-server-no-session "No such session")
+(define-error 'angelia-server-outcome-unknown "Outcome of an earlier request unknown")
+;; Stands for an error that a request ran into when it was first carried out.
+;; Its data are the KIND and MESSAGE that were reported then.
+(define-error 'angelia-server--recorded-error "Recorded error")
 
 ;; ---------------------------------------------------------------------------
 ;; Debug logging -- stderr only, never stdout.
@@ -442,6 +447,130 @@ No-op when the delay is 0.  Called once per request in
   (when (> angelia-server--response-delay-ms 0)
     (sleep-for (/ angelia-server--response-delay-ms 1000.0))))
 
+;; Requests that must not run twice.
+;;
+;; When the link dies, the client cannot know whether a request that changes
+;; something was carried out.  Such requests therefore carry a key.  Before
+;; running one, the server claims its key by creating a file of that name, and
+;; afterwards puts the reply in there.  Whoever gets the same request again, this
+;; server or the next one, finds the claim and gives the recorded reply.  That also
+;; stops a request that was stuck in a dead link and comes through much later.
+
+(defvar angelia-server--once-directory "~/.cache/angelia/requests/"
+  "Directory of claimed request keys.")
+
+(defconst angelia-server--once-keep-seconds (* 2 24 3600)
+  "How long a recorded reply is kept when the client does not confirm it.")
+
+(defvar angelia-server--once-cleaned nil
+  "Non-nil once old files were removed from `angelia-server--once-directory'.")
+
+(defun angelia-server--once-file (key)
+  "Return the file that stands for the request KEY."
+  (unless (and (stringp key) (string-match-p "\\`[0-9a-f]+\\'" key))
+    (error "Bad request key: %S" key))
+  (expand-file-name key angelia-server--once-directory))
+
+(defun angelia-server--once-clean ()
+  "Remove what clients that never came back left behind."
+  (unless angelia-server--once-cleaned
+    (setq angelia-server--once-cleaned t)
+    (dolist (file (ignore-errors
+                    (directory-files angelia-server--once-directory t "\\`[0-9a-f]")))
+      (when (time-less-p angelia-server--once-keep-seconds
+                         (time-since (file-attribute-modification-time
+                                      (file-attributes file))))
+        (ignore-errors (delete-file file))))))
+
+(defun angelia-server--once-claim (file)
+  "Create FILE.  Return t, `taken' if it exists already, or nil if that fails."
+  (condition-case err
+      (progn
+        (with-file-modes #o700
+          (make-directory (file-name-directory file) t))
+        (with-file-modes #o600
+          (write-region "" nil file nil 'silent nil 'excl))
+        t)
+    (file-already-exists 'taken)
+    (error
+     (angelia-server--log "cannot record requests: %s" (error-message-string err))
+     nil)))
+
+(defun angelia-server--once-record (file key value)
+  "Put the JSON object with KEY and VALUE into FILE, all at once."
+  (condition-case err
+      (let ((h (make-hash-table :test #'equal))
+            (new (concat file ".new"))
+            (coding-system-for-write 'no-conversion))
+        (puthash key value h)
+        (with-file-modes #o600
+          (write-region (encode-coding-string (json-serialize h) 'utf-8 t)
+                        nil new nil 'silent))
+        (rename-file new file t))
+    (error
+     (angelia-server--log "cannot record a reply: %s" (error-message-string err)))))
+
+(defun angelia-server--once-recorded (file seconds)
+  "Return the object recorded in FILE, waiting up to SECONDS for it, or nil.
+Another server may still be busy with the request."
+  (let ((deadline (+ (float-time) seconds))
+        text)
+    (while (progn
+             (setq text (with-temp-buffer
+                          (set-buffer-multibyte nil)
+                          (ignore-errors (insert-file-contents-literally file))
+                          (buffer-string)))
+             (and (equal text "") (< (float-time) deadline)))
+      (sleep-for 0.1))
+    (unless (equal text "")
+      (json-parse-string (decode-coding-string text 'utf-8 t)
+                         :object-type 'hash-table
+                         :null-object :null :false-object :false))))
+
+(defun angelia-server--run (handler conn params)
+  "Call HANDLER with CONN and PARAMS, once only if they carry a key.
+PARAMS->once is the key.  PARAMS->forget lists keys whose replies have arrived."
+  (let* ((key (and (hash-table-p params) (gethash "once" params)))
+         (file (and key (angelia-server--once-file key)))
+         (claim (and file (angelia-server--once-claim file))))
+    (cond
+     ((eq claim 'taken)
+      (let ((record (angelia-server--once-recorded file 10)))
+        (angelia-server--log "request %s was carried out before" key)
+        (cond
+         ((null record)
+          (signal 'angelia-server-outcome-unknown (list key)))
+         ((gethash "error" record)
+          (signal 'angelia-server--recorded-error
+                  (append (gethash "error" record) nil)))
+         (t (gethash "result" record)))))
+     (claim
+      (angelia-server--once-clean)
+      (mapc (lambda (k)
+              (ignore-errors (delete-file (angelia-server--once-file k))))
+            (gethash "forget" params))
+      (condition-case err
+          (let ((result (funcall handler conn params)))
+            (angelia-server--once-record file "result" result)
+            result)
+        (error
+         (angelia-server--once-record
+          file "error" (vector (symbol-name (car err)) (error-message-string err)))
+         (signal (car err) (cdr err)))))
+     (t (funcall handler conn params)))))
+
+(defun angelia-server--builtin-outcome (_conn params)
+  "Say what became of the request with the key PARAMS->key.
+Return {result} or {error}, as recorded, or {} if it was not carried out.  In that
+case it never will be, even if it still arrives."
+  (let ((file (angelia-server--once-file (gethash "key" params))))
+    (pcase (angelia-server--once-claim file)
+      ('taken (or (angelia-server--once-recorded file 10)
+                  (signal 'angelia-server-outcome-unknown (list (gethash "key" params)))))
+      (_ (angelia-server--once-record
+          file "error" (vector "error" "Request was given up"))
+         (make-hash-table)))))
+
 (defun angelia-server--dispatch (conn frame)
   "Dispatch FRAME (a parsed JSON-RPC envelope) through the method registry.
 CONN is the connection context, passed verbatim to every handler."
@@ -469,7 +598,7 @@ CONN is the connection context, passed verbatim to every handler."
      (t
       (condition-case err
           (let ((result (tempus-measure method
-                          (funcall handler conn params))))
+                          (angelia-server--run handler conn params))))
             (when (angelia-server--has-id-p id)
               (angelia-server--write-frame
                (angelia-server--make-result id result))))
@@ -478,11 +607,13 @@ CONN is the connection context, passed verbatim to every handler."
          (when (angelia-server--has-id-p id)
            ;; The error symbol lets the client tell "no such file" from other
            ;; failures without parsing the message.
-           (let ((data (make-hash-table :test #'equal)))
-             (puthash "kind" (symbol-name (car err)) data)
+           (let ((data (make-hash-table :test #'equal))
+                 (recorded (eq (car err) 'angelia-server--recorded-error)))
+             (puthash "kind" (if recorded (nth 1 err) (symbol-name (car err))) data)
              (angelia-server--write-frame
-              (angelia-server--make-error id -32603
-                                          (error-message-string err) data))))))))))
+              (angelia-server--make-error
+               id -32603 (if recorded (nth 2 err) (error-message-string err))
+               data))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Process filter (binds stdin bytes -> dispatch).
@@ -725,6 +856,7 @@ LSP programs after the load, so the client can confirm what was applied."
     (puthash "programs" (angelia-server--lsp-programs-hash) result)
     result))
 
+(angelia-server-register-method "server/outcome"      #'angelia-server--builtin-outcome)
 (angelia-server-register-method "server/ping"    #'angelia-server--builtin-ping)
 (angelia-server-register-method "server/version" #'angelia-server--builtin-version)
 (angelia-server-register-method "server/info"    #'angelia-server--builtin-info)
@@ -1055,7 +1187,8 @@ Returns `{accepted: N}' where N is the running byte count."
          (state (and session (gethash session angelia-server--sessions))))
     (unless (and (stringp session) state
                  (eq (plist-get state :kind) 'file-write))
-      (error "file/write-chunk: unknown or wrong-kind session: %S" session))
+      (signal 'angelia-server-no-session
+              (list (format "file/write-chunk: unknown or wrong-kind session: %S" session))))
     (unless (stringp b64)
       (error "file/write-chunk: missing string `data' parameter"))
     (let* ((bytes (base64-decode-string b64))
@@ -1080,7 +1213,8 @@ error and leaves the tmp file in place for `--cleanup-session' to drop."
          (state (and session (gethash session angelia-server--sessions))))
     (unless (and (stringp session) state
                  (eq (plist-get state :kind) 'file-write))
-      (error "file/write-finish: unknown or wrong-kind session: %S" session))
+      (signal 'angelia-server-no-session
+              (list (format "file/write-finish: unknown or wrong-kind session: %S" session))))
     (let ((expected (plist-get state :expected-size))
           (written (plist-get state :written-so-far))
           (h (make-hash-table :test #'equal)))
@@ -1886,21 +2020,35 @@ the two streams can be reported separately."
 (defun angelia-server--proc-exec-stdin (_conn params)
   "Write PARAMS->data (base64) to the stdin of PARAMS->session.
 Optional PARAMS->eof, when non-nil and not :false, sends EOF after the bytes.
-Returns `{accepted: N}'."
+Returns `{accepted: N}'.
+
+A client that may have to send input again after a lost link passes PARAMS->at,
+the offset of the bytes in the whole input.  What was written before is skipped
+then, and N is the number of bytes written in all."
   (let* ((session (and (hash-table-p params) (gethash "session" params)))
          (state (and session (gethash session angelia-server--sessions)))
          (b64 (and (hash-table-p params) (gethash "data" params)))
-         (eof (and (hash-table-p params) (gethash "eof" params))))
+         (eof (and (hash-table-p params) (gethash "eof" params)))
+         (at (and (hash-table-p params) (gethash "at" params))))
     (unless (and state (eq (plist-get state :kind) 'proc-exec))
       (error "proc/exec-stdin: unknown or wrong-kind session: %S" session))
-    (let ((proc (plist-get state :process))
-          (n 0))
-      (when (stringp b64)
-        (let ((bytes (base64-decode-string b64)))
-          (when (> (length bytes) 0)
-            (process-send-string proc bytes))
-          (setq n (length bytes))))
-      (when (and eof (not (eq eof :false)))
+    (let* ((proc (plist-get state :process))
+           (bytes (if (stringp b64) (base64-decode-string b64) ""))
+           (n (length bytes))
+           (had (or (plist-get state :stdin-size) 0)))
+      (when at
+        (when (> at had)
+          (error "proc/exec-stdin: input missing between %d and %d" had at))
+        (setq bytes (substring bytes (min n (- had at)))
+              n (+ had (length bytes)))
+        (setq state (plist-put state :stdin-size n)))
+      ;; Recorded before writing, which may wait and handle other requests.
+      (setq eof (and eof (not (eq eof :false)) (not (plist-get state :stdin-eof))))
+      (when eof (setq state (plist-put state :stdin-eof t)))
+      (puthash session state angelia-server--sessions)
+      (when (> (length bytes) 0)
+        (process-send-string proc bytes))
+      (when eof
         (process-send-eof proc))
       (let ((h (make-hash-table :test #'equal)))
         (puthash "accepted" n h)
@@ -2166,6 +2314,9 @@ so such builds poll; see `angelia-server--file-watch'."
   "Set up what every kind of server needs."
   (setq create-lockfiles nil            ; lock files of our own uploads are noise
         read-process-output-max (* 1024 1024) ; the default is 4 KB per read
+        ;; Or Emacs waits 10 ms and more after every read that is not full, which
+        ;; with this size and a terminal (4 KB at a time) is every read.
+        process-adaptive-read-buffering nil
         angelia-server--start-time (current-time)
         angelia-server--inbuf (unibyte-string)
         angelia-server--quit-flag nil
@@ -2205,6 +2356,11 @@ is set."
           (angelia-server--read-notifications))
       (when (process-live-p proc)
         (delete-process proc))
+      ;; An upload that was cut off must not leave its temporary file behind.
+      (maphash (lambda (_id state)
+                 (when (eq (plist-get state :kind) 'file-write)
+                   (angelia-server--cleanup-session state)))
+               (copy-hash-table angelia-server--sessions))
       (angelia-server--log "shutdown"))))
 
 ;; ---------------------------------------------------------------------------
@@ -2261,7 +2417,8 @@ left.  Emacs restores the default for the programs it starts itself."
 
 (defun angelia-server-relay-main ()
   "Connect ssh with the detached server that ANGELIA_SERVER_ID names."
-  (setq read-process-output-max (* 1024 1024))
+  (setq read-process-output-max (* 1024 1024)
+        process-adaptive-read-buffering nil)
   (let* ((socket (angelia-server--socket-file))
          (deadline (+ (float-time) 10))
          (server (angelia-server--connect-socket socket))

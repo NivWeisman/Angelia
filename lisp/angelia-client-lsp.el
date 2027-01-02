@@ -81,9 +81,23 @@ login shell loads its login environment (PATH, etc.) before exec-ing the
 language server -- the same path Angelia uses everywhere else.  LSP-COMMAND
 must contain no single quotes (a csh login-wrap constraint)."
   (angelia-client--log "lsp: spawn host=%s cmd=%s" host lsp-command)
+  ;; Apart from the messages: its log must not end up in the middle of one.
+  (unless (plist-member args :stderr)
+    (setq args (append args (list :stderr (get-buffer-create
+                                           (format "*angelia-lsp-stderr<%s>*" host))))))
+  (if-let ((conn (angelia-client--detached-conn host)))
+      (angelia-client--make-detached-process
+       conn (list "bash" "-c" lsp-command) "~"
+       (append args (list :name (format "angelia-lsp<%s>" host)
+                          :coding 'utf-8-emacs-unix :noquery t)))
+    (angelia-client-lsp--make-ssh-process host lsp-command args)))
+
+(defun angelia-client-lsp--make-ssh-process (host lsp-command args)
+  "Run LSP-COMMAND on HOST over ssh, with ARGS as for `make-process'."
   ;; ssh is a local program: from a remote `default-directory' Emacs would ask
   ;; the file handler where to run it.
-  (let ((default-directory temporary-file-directory))
+  (let ((default-directory temporary-file-directory)
+        (process-adaptive-read-buffering nil)) ; or each short message waits
     (apply #'make-process
            (append
             args
@@ -92,7 +106,9 @@ must contain no single quotes (a csh login-wrap constraint)."
              :command         (angelia-client--ssh-argv
                                host (angelia-client--login-wrap host lsp-command))
              :connection-type 'pipe
-             :coding          'binary
+             ;; jsonrpc counts bytes in a multibyte buffer, so the process has to
+             ;; decode; `binary' miscounts anything but ASCII.
+             :coding          'utf-8-emacs-unix
              :noquery         t)))))
 
 ;; ---------------------------------------------------------------------------
@@ -127,7 +143,8 @@ A sentinel is attached that removes PROC from the registry when it exits."
 (defun angelia-client-lsp--cleanup-host (host)
   "Kill every live LSP subprocess registered under HOST."
   (dolist (proc (gethash host angelia-client-lsp--processes))
-    (when (process-live-p proc)
+    ;; One that stands for a process of a detached server outlives the link.
+    (when (and (process-live-p proc) (not (process-get proc 'angelia-pipe)))
       (angelia-client--log "lsp: killing %s on Angelia disconnect of %s"
                            (process-name proc) host)
       (delete-process proc)))

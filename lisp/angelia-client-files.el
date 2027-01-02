@@ -159,6 +159,9 @@ Always asks the server; a cached answer could hide somebody else's edit."
     (let ((stored (visited-file-modtime))
           (parsed (and (stringp buffer-file-name)
                        (angelia-client-files--parse buffer-file-name))))
+      (when (and parsed (gethash parsed angelia-client-files--unsettled))
+        (angelia-client-files--settle (car parsed) (cdr parsed))
+        (setq stored (visited-file-modtime)))
       (cond
        ((or (null parsed) (eq stored 0)) t)
        ((eq stored -1)                  ; did not exist when visited
@@ -599,53 +602,117 @@ order even though several are on the way at once."
       (if (and (< offset total) (< pending angelia-client-files--write-window))
           (let ((next (min total (+ offset angelia-client-files--write-chunk-size))))
             (cl-incf pending)
-            (jsonrpc-async-request
-             (angelia-client--conn-jsonrpc conn) 'file/write-chunk
+            (angelia-client--send
+             conn 'file/write-chunk
              (angelia-client-files--params
               "session" session
               "data" (base64-encode-string (substring bytes offset next) t))
-             :timeout nil
-             :success-fn (lambda (_) (cl-decf pending))
-             :error-fn (lambda (err) (setq failure (plist-get err :message))))
+             (lambda (_) (cl-decf pending))
+             (lambda (err) (setq failure (plist-get err :message))))
             (setq offset next))
         (let ((before pending))
           (angelia-client--await-session
            conn (lambda () (or failure (< pending before)))
-           angelia-client-files--io-timeout "file/write-chunk"))))
+           angelia-client-files--io-timeout "file/write-chunk" nil 'no-follow))))
     (when failure
       (signal (if (process-live-p proc) 'jsonrpc-error 'angelia-client-connection-lost)
               (list (format "file/write-chunk failed: %s" failure))))))
 
-(defun angelia-client-files--upload (host remote bytes append)
+(defun angelia-client-files--upload-small (host params bytes key)
+  "Write BYTES to HOST in one request with the key KEY; PARAMS say where."
+  (puthash "data" (base64-encode-string bytes t) params)
+  (puthash "once" key params)
+  (angelia-client-call host 'file/write params angelia-client-files--io-timeout))
+
+(defun angelia-client-files--upload-large (host params bytes key)
+  "Write BYTES to HOST in chunks; PARAMS say where.
+The file changes only with the last request, which has the key KEY."
+  (puthash "size" (length bytes) params)
+  (let* ((session (angelia-client-open-session
+                   host 'file/write-open params #'ignore
+                   :timeout angelia-client-files--io-timeout))
+         (conn (gethash host angelia-client--connections))
+         done)
+    (unwind-protect
+        (progn
+          (angelia-client-files--send-chunks host session bytes)
+          (prog1 (angelia-client-call
+                  host 'file/write-finish
+                  (angelia-client-files--params "session" session "once" key)
+                  angelia-client-files--io-timeout)
+            (setq done t)))
+      ;; Also on C-g, so the server drops its half-written temp file.
+      (cond (done)
+            ((angelia-client--existing-live-connection host)
+             (angelia-client-close-session host session))
+            ;; A server that keeps running ends sessions we do not know.
+            (conn (angelia-client-deregister-session conn session))))))
+
+(defvar angelia-client-files--unsettled (make-hash-table :test #'equal)
+  "Map (HOST . REMOTE) to (KEY . BUFFER) of a save whose outcome is unknown.
+BUFFER is the buffer that was being saved, if any.")
+
+(defun angelia-client-files--settle (host remote)
+  "Find out whether the last save of REMOTE on HOST, if cut off, took place.
+If so, the file on disk is ours, and the buffer it came from is told, or Emacs
+would say that somebody else changed it.  If not, it will not happen any more."
+  (when-let* ((entry (gethash (cons host remote) angelia-client-files--unsettled))
+              (key (car entry)))
+    (let* ((buffer (cdr entry))
+           (reply (angelia-client-call host 'server/outcome
+                                       (angelia-client-files--params "key" key)))
+           (attrs (angelia-client-files--attrs-from-wire
+                   (plist-get (plist-get reply :result) :attrs))))
+      (remhash (cons host remote) angelia-client-files--unsettled)
+      (angelia-client--log "cut-off save of %s on %s: %s" remote host
+                           (if attrs "was carried out" "was not carried out"))
+      (when (and attrs (buffer-live-p buffer))
+        (with-current-buffer buffer
+          (when (and buffer-file-name
+                     (equal (cons host remote)
+                            (angelia-client-files--parse buffer-file-name)))
+            (angelia-client-files--set-modtime (nth 5 attrs))))))))
+
+(defun angelia-client-files--upload (host remote bytes append &optional buffer)
   "Write the unibyte string BYTES to REMOTE on HOST; return the new attributes.
 APPEND adds them to the end instead.  Small contents take one request, larger
-ones the `file/write-open' -> `file/write-chunk' -> `file/write-finish' flow."
-  (let ((chunk-size angelia-client-files--write-chunk-size)
-        (params (angelia-client-files--params "path" remote))
+ones the `file/write-open' -> `file/write-chunk' -> `file/write-finish' flow.
+Survives a short loss of the connection, and writes once at most.  BUFFER is the
+one being saved, if any; see `angelia-client-files--settle'."
+  (let ((place (cons host remote))
+        (small (<= (length bytes) angelia-client-files--write-chunk-size))
+        (tries 0)
         result)
-    (when append (puthash "append" t params))
-    (setq
-     result
-     (if (<= (length bytes) chunk-size)
-         (progn
-           (puthash "data" (base64-encode-string bytes t) params)
-           (angelia-client-call host 'file/write params
-                                angelia-client-files--io-timeout))
-       (puthash "size" (length bytes) params)
-       (let ((session (angelia-client-open-session
-                       host 'file/write-open params #'ignore
-                       :timeout angelia-client-files--io-timeout))
-             done)
-         (unwind-protect
-             (progn
-               (angelia-client-files--send-chunks host session bytes)
-               (prog1 (angelia-client-call
-                       host 'file/write-finish
-                       (angelia-client-files--params "session" session)
-                       angelia-client-files--io-timeout)
-                 (setq done t)))
-           ;; Also on C-g, so the server drops its half-written temp file.
-           (unless done (angelia-client-close-session host session))))))
+    (while (not result)
+      (let ((key (angelia-client--new-key))
+            (params (angelia-client-files--params "path" remote)))
+        (when append (puthash "append" t params))
+        ;; Until we know better, which C-g may prevent.
+        (puthash place (cons key buffer) angelia-client-files--unsettled)
+        (condition-case err
+            (setq result (if small
+                             (angelia-client-files--upload-small host params bytes key)
+                           (angelia-client-files--upload-large host params bytes key)))
+          ((angelia-client-connection-lost angelia-client-unreachable
+            angelia-client-timeout jsonrpc-error)
+           (let ((no-session (eq (angelia-client-files--error-kind err)
+                                 'angelia-server-no-session)))
+             (when (eq (car err) 'jsonrpc-error)
+               (remhash place angelia-client-files--unsettled))
+             (if (and (not small) angelia-client-auto-reconnect
+                      (< (cl-incf tries) 3)
+                      (or no-session
+                          (and (eq (car err) 'angelia-client-connection-lost)
+                               (ignore-errors (angelia-client--ready host)))))
+                 ;; The chunks went with the link: once more from the start, or
+                 ;; not at all if the last request did get through.
+                 (when-let* ((reply
+                              (angelia-client-call
+                               host 'server/outcome
+                               (angelia-client-files--params "key" key))))
+                   (setq result (plist-get reply :result)))
+               (signal (car err) (cdr err))))))))
+    (remhash place angelia-client-files--unsettled)
     ;; Emacs asks about the file it has just saved.
     (angelia-client-files--cache-put angelia-client-files--stat-cache
                                      (cons host remote) (plist-get result :stat))
@@ -658,6 +725,7 @@ applies the buffer's encoding, line endings and format; its bytes are uploaded."
   (pcase-let ((`(,start ,end ,filename ,append ,visit ,_lockname ,mustbenew) args))
     (when (and append (not (eq append t)) (numberp append))
       (error "angelia: write-region at an offset is not implemented"))
+    (angelia-client-files--settle host remote)
     ;; Probe-then-write is not atomic, but it honours the contract instead of
     ;; silently clobbering.
     (when (and mustbenew
@@ -678,7 +746,8 @@ applies the buffer's encoding, line endings and format; its bytes are uploaded."
                 (angelia-client-files--with-local-io
                   (insert-file-contents-literally local))
                 (buffer-string))
-              append))))
+              append
+              (and (eq visit t) (current-buffer))))))
       (when (or (eq visit t) (stringp visit))
         (setq buffer-file-name (if (stringp visit) visit filename))
         (set-buffer-modified-p nil)
@@ -930,25 +999,29 @@ one; `exec-path', which every search starts with, fetches it."
 (defun angelia-client-files--make-process (host remote-dir args)
   "Implement `make-process' for REMOTE-DIR on HOST; ARGS is its keyword plist.
 Runs the command over an ssh session of its own, so the caller gets a real process whose
-status, input and signals work.  This is what lsp-mode's own clients use."
-  (let* ((quote-arg (lambda (s)
-                      (replace-regexp-in-string
-                       "\\\\?'" "\"$(printf \"\\\\047\")\""
-                       (shell-quote-argument s) t t)))
-         (dir (if (string-match "\\`\\(~[^/]*\\)\\(.*\\)" remote-dir)
-                  (concat (match-string 1 remote-dir)
-                          (funcall quote-arg (match-string 2 remote-dir)))
-                (funcall quote-arg remote-dir)))
-         (command (mapconcat quote-arg (plist-get args :command) " "))
-         (default-directory temporary-file-directory)
-         (args (copy-sequence args)))
-    (setq args (plist-put args :command
-                          (angelia-client--ssh-argv
-                           host (angelia-client--login-wrap-any
-                                 host (format "cd %s && exec %s" dir command)))))
-    (setq args (plist-put args :connection-type 'pipe))
-    (setq args (plist-put args :file-handler nil))
-    (apply #'make-process args)))
+status, input and signals work.  This is what lsp-mode's own clients use.  Under a
+server that outlives the link, see `angelia-client--make-detached-process'."
+  (if-let ((conn (angelia-client--detached-conn host)))
+      (angelia-client--make-detached-process
+       conn (plist-get args :command) remote-dir args)
+    (let* ((quote-arg (lambda (s)
+                        (replace-regexp-in-string
+                         "\\\\?'" "\"$(printf \"\\\\047\")\""
+                         (shell-quote-argument s) t t)))
+           (dir (if (string-match "\\`\\(~[^/]*\\)\\(.*\\)" remote-dir)
+                    (concat (match-string 1 remote-dir)
+                            (funcall quote-arg (match-string 2 remote-dir)))
+                  (funcall quote-arg remote-dir)))
+           (command (mapconcat quote-arg (plist-get args :command) " "))
+           (default-directory temporary-file-directory)
+           (args (copy-sequence args)))
+      (setq args (plist-put args :command
+                            (angelia-client--ssh-argv
+                             host (angelia-client--login-wrap-any
+                                   host (format "cd %s && exec %s" dir command)))))
+      (setq args (plist-put args :connection-type 'pipe))
+      (setq args (plist-put args :file-handler nil))
+      (apply #'make-process args))))
 
 (defun angelia-client-files--take (list count)
   "Return the first COUNT elements of LIST, or LIST when COUNT is not a count.
@@ -1173,8 +1246,13 @@ ARGS is (PROGRAM &optional INFILE BUFFER DISPLAY &rest CMDARGS)."
          (result (or (and (null stdin) (angelia-client-git--take host remote-dir argv))
                      (progn
                        (angelia-client-git--run-ahead host remote-dir argv)
-                       (angelia-client--exec host argv
-                                             :cwd remote-dir :stdin stdin))))
+                       (if angelia-client--read-only
+                           (angelia-client--call-again
+                            host (lambda ()
+                                   (angelia-client--exec host argv :cwd remote-dir
+                                                         :stdin stdin)))
+                         (angelia-client--exec host argv :cwd remote-dir
+                                               :stdin stdin)))))
          (exit (plist-get result :exit))
          (signal (plist-get result :signal))
          (stdout (plist-get result :stdout))

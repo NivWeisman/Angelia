@@ -26,9 +26,24 @@
      (fake-lsp-hash "uri" (concat fake-lsp-root "/b%20c.txt")
                     "range" (fake-lsp-hash "start" pos "end" pos)))))
 
+;; The contents as the server sees them, and how often it was started.
+(defvar fake-lsp-text nil)
+(angelia-server-register-method
+ "textDocument/didOpen"
+ (lambda (_conn params)
+   (setq fake-lsp-text (gethash "text" (gethash "textDocument" params)))))
+(angelia-server-register-method
+ "textDocument/didChange"
+ (lambda (_conn params)
+   (setq fake-lsp-text
+         (gethash "text" (aref (gethash "contentChanges" params) 0)))))
+(angelia-server-register-method
+ "fake/state"
+ (lambda (_conn _params) (fake-lsp-hash "pid" (emacs-pid) "text" fake-lsp-text)))
+
 (angelia-server-register-method "shutdown" (lambda (&rest _) :null))
-(dolist (m '("initialized" "exit" "textDocument/didOpen" "textDocument/didClose"
-             "textDocument/didChange" "workspace/didChangeConfiguration"
+(dolist (m '("initialized" "exit" "textDocument/didClose" "textDocument/didSave"
+             "workspace/didChangeConfiguration"
              "$/setTrace"))
   (angelia-server-register-method m #'ignore))
 

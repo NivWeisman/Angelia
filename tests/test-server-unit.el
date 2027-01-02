@@ -696,4 +696,42 @@ listener (here a throwaway Emacs server process) stands in for the master."
             (should (member '(deleted . "gone") events)))
         (cancel-timer timer)))))
 
+(ert-deftest test-server-requests-run-once ()
+  "A request with a key runs once; later ones get the same reply."
+  (let* ((angelia-server--once-directory
+          (file-name-as-directory (make-temp-file "angelia-once-" t)))
+         (runs 0)
+         (handler (lambda (_conn params)
+                    (cl-incf runs)
+                    (if (gethash "fail" params)
+                        (signal 'file-missing (list "gone"))
+                      runs)))
+         (params (lambda (&rest kv)
+                   (let ((h (make-hash-table :test #'equal)))
+                     (while kv (puthash (pop kv) (pop kv) h))
+                     h))))
+    (unwind-protect
+        (progn
+          (dotimes (_ 2)
+            (should (eql 1 (angelia-server--run handler nil (funcall params "once" "a1")))))
+          (should (eq 'file-missing
+                      (car (should-error (angelia-server--run
+                                          handler nil (funcall params "once" "a2" "fail" t))))))
+          (should (equal '(angelia-server--recorded-error "file-missing" "gone")
+                         (should-error (angelia-server--run
+                                        handler nil (funcall params "once" "a2" "fail" t)))))
+          (should (= 2 runs))
+          ;; One that is asked about before it arrives does not run any more.
+          (should (= 0 (hash-table-count
+                        (angelia-server--builtin-outcome nil (funcall params "key" "a3")))))
+          (should-error (angelia-server--run handler nil (funcall params "once" "a3")))
+          (should (= 2 runs))
+          (should (eql 1 (gethash "result" (angelia-server--builtin-outcome
+                                            nil (funcall params "key" "a1")))))
+          ;; Confirmed ones are forgotten, and keys are no file names.
+          (angelia-server--run handler nil (funcall params "once" "a4" "forget" ["a1" "../x"]))
+          (should-not (file-exists-p (angelia-server--once-file "a1")))
+          (should-error (angelia-server--run handler nil (funcall params "once" "../x"))))
+      (delete-directory angelia-server--once-directory t))))
+
 ;;; test-server-unit.el ends here

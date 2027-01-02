@@ -71,10 +71,13 @@ the background. After `angelia-client-reconnect-max-attempts` (5) failures it
 waits for the next time you use the host. `M-x angelia-client-reconnect` tries
 right away; it is also needed when the login wants a password.
 
-A request that was under way when the link died is repeated only if it changes
-nothing. Others, such as delete or rename, report an error, because they may have
-been carried out already. File watches are opened again. Processes and terminals
-end with the connection, unless the server keeps running:
+A request that was under way when the link died, such as a save, is sent again when
+the link is back. The host keeps a record of each request that changes something
+(in `~/.cache/angelia/requests`) and carries it out only once. When the link does
+not come back in time you get an error and the buffer stays modified; the next save
+first finds out what became of the last one. File watches are opened again.
+Commands that Emacs runs and waits for are repeated only if they change nothing.
+Processes and terminals end with the connection, unless the server keeps running:
 
 **A server that keeps running (off by default).** With
 
@@ -83,12 +86,14 @@ end with the connection, unless the server keeps running:
 ```
 
 the server on the host survives a lost link. After reconnecting, terminals,
-processes and watches go on where they were, and output from the time in between
-arrives. Takes effect on the next `M-x angelia-client-reconnect`, which starts a
+processes, language servers and watches go on where they were, and output from the
+time in between arrives. Eglot and lsp-mode do not notice: a language server gets
+what you edited meanwhile once the link is back, and anything they ask it before
+that fails at once. Takes effect on the next `M-x angelia-client-reconnect`, which starts a
 fresh server; `M-x angelia-client-server-info` shows `persistent=yes`. The server
 ends when you disconnect or leave Emacs, or
 `angelia-client-persistent-server-idle-minutes` (10) after the link was lost.
-Language servers still end with the link. It listens on a socket in
+It listens on a socket in
 `/tmp/angelia-UID/` that only you can open, next to its log. A host that ends all
 your processes at logout (systemd's `KillUserProcesses=yes`) ends this one, too.
 
