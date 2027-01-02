@@ -41,6 +41,7 @@ becomes the result, in the form `angelia-client--exec' returns, or `failed'.")
          stdout stderr)
     (puthash "argv" (vconcat argv) params)
     (puthash "cwd" dir params)
+    (when angelia-client-project-env (puthash "project-env" "ready" params))
     (puthash (cons host (cons dir argv))
              (list :conn conn :generation angelia-client--generation
                    :time (float-time) :run run)

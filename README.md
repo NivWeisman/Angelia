@@ -118,6 +118,31 @@ time, each with its own login and server, and one Emacs can use several hosts.
 `angelia-client-files-auto-save-directory`, so they need no connection. After a
 crash, visit the file and use `M-x recover-this-file`.
 
+## Project environments
+
+Programs that Angelia runs on a host get the environment of the project they run
+in, as they would in your shell there: language servers, `M-x compile`,
+`M-!`, formatters, git hooks. It is taken from
+
+- **direnv** (`.envrc`),
+- **mise** (`mise.toml` and its other names, `.tool-versions`),
+- **asdf** (`.tool-versions`),
+
+in the directory or above it, if the tool is installed on the host. Programs that
+are only on the project's `PATH` are found, too.
+
+direnv and mise load only files you have allowed. If one is blocked, Angelia says
+so once and runs programs without it; `M-! direnv allow` (or `mise trust`) in a
+buffer of the project allows it.
+
+The environment is loaded once and again when its files change. The first program
+waits for that, which can take long with nix; git's questions about a file you open
+do not. Language servers that are running keep what they started with, so restart
+them after a change. `M-x angelia-client-env-reload` loads everything again.
+
+Terminals are left alone, because the shells in them have their own hooks. To turn
+all this off, set `angelia-client-project-env` to nil.
+
 ## Server-side config
 
 The server runs `emacs --batch -Q`, so it never inherits the remote host's
@@ -160,6 +185,7 @@ Angelia path; capped by `angelia-client-files-search-max`.
 | `M-x angelia-client-connect`         | Connect to a host explicitly (otherwise opening a remote file connects on demand). |
 | `M-x angelia-grep`                   | Stream `rg`/`grep` results from the remote host into a `grep-mode` buffer. |
 | `M-x angelia-client-load-server-config` | Deploy and load `angelia-server-config-file` into the remote server. |
+| `M-x angelia-client-env-reload`      | Load project environments again. |
 | `M-x angelia-client-disconnect`      | Tear down a connection. |
 | `M-x angelia-client-reconnect`       | Connect again now; ssh may ask for a password. |
 | `M-x angelia-client-send-ping`       | Round-trip ping; reports milliseconds. |
