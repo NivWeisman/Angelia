@@ -353,9 +353,12 @@ passes them to a local process; git's GIT_INDEX_FILE is one that must not get
 lost.  What belongs to this machine, and everything Emacs was started with, is
 left out."
   (let ((global (default-toplevel-value 'process-environment))
+        ;; Magit before 4.0 puts GIT_INDEX_FILE only there.
+        (all (append (bound-and-true-p magit-tramp-process-environment)
+                     process-environment))
         seen env)
-    (unless (eq global process-environment)
-      (dolist (entry process-environment)
+    (unless (eq global all)
+      (dolist (entry all)
         (when (string-match
                "\\`\\([A-Za-z_][A-Za-z0-9_]*\\)\\(=\\(\\(?:.\\|\n\\)*\\)\\)?\\'" entry)
           (let ((name (match-string 1 entry))

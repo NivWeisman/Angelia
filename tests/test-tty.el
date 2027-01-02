@@ -247,6 +247,14 @@
           (should (equal want (car r)))
           (should (equal "finished\n" (nth 2 r))))))))
 
+;; What Magit 3 binds instead of `process-environment' in remote directories.
+(defvar magit-tramp-process-environment nil)
+
+(ert-deftest test-caller-environment-of-old-magit ()
+  "Magit 3 names a temporary index in a variable of its own."
+  (let ((magit-tramp-process-environment '("GIT_INDEX_FILE=/x")))
+    (should (equal '(("GIT_INDEX_FILE" . "/x")) (angelia-client--caller-env)))))
+
 (ert-deftest test-write-with-remote-temporary-directory ()
   "`make-nearby-temp-file' works, and so does all else with its binding."
   (angelia-tests--tty-both dir
