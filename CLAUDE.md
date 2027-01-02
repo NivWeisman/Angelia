@@ -24,6 +24,7 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - `tests/test-resilience.el` (Layer 3) — cut and frozen links, shared login, auto-save, persistent server, several Emacsen at once. Do not run it next to Layer 1, which deletes the deployed server file.
 - `tests/test-lsp-mode.el` — the real lsp-mode against `tests/fake-lsp-server.el`; skipped unless lsp-mode is on `load-path`.
 - `tests/test-tty.el` — terminals for other packages, with and without the persistent server; the vterm part is skipped unless vterm and its module are on `load-path`.
+- `tests/test-magit.el` — VC, and the real Magit (skipped unless it is on `load-path`), checked with a local git.
 - `tests/test-helpers.el`, `tests/run-all.el` — shared utilities and runner.
 
 ## Hard rules
@@ -62,6 +63,11 @@ ssh runs `angelia-server-relay-main`, which copies bytes to a detached server (`
 ## Terminals for other packages
 
 `make-process` with a pty goes to `angelia-client--make-tty-process` (lisp/angelia-client-proc.el). Packages use Emacs primitives on the result, so it must be a real local process on a pty.
+
+- **Processes that packages start are real ones.** `start-file-process` goes through `make-process`; status, exit code, input and signals must be right, since Magit, VC and `compile` wait for them. The stand-in for a process on the persistent server really exits with the remote status.
+- **Pass on the caller's environment** (`angelia-client--caller-env`) with every command. Losing `GIT_INDEX_FILE` makes Magit change the wrong index.
+- **Use `angelia-client--local-temp-dir`, never `temporary-file-directory`**, for local files: callers bind the latter to a remote directory.
+- **Quote with `angelia-client--quote-arg` inside `angelia-client--sh-command`**, which also handles newlines.
 
 - Direct mode: the process is `ssh -tt`. Persistent mode: it is a local `cat` standing for a `proc/start` session. Test both.
 - Never wait for the host in anything that runs on typing, output or a resize.

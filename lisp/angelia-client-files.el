@@ -442,7 +442,7 @@ No file handler may act on it a second time, and it needs no lock file."
   (declare (indent 0) (debug (body)))
   `(let ((file-name-handler-alist nil)
          (create-lockfiles nil)
-         (default-directory temporary-file-directory))
+         (default-directory (angelia-client--local-temp-dir)))
      ,@body))
 
 (defun angelia-client-files--fetch (host remote local &optional limit near)
@@ -495,7 +495,7 @@ going to visit REMOTE, so that Emacs will ask about the files near it."
 The extension keeps rules that go by name, such as `auto-coding-alist', working."
   (declare (indent 2) (debug (symbolp form body)))
   `(let ((,var (make-temp-file
-                (expand-file-name "angelia-" temporary-file-directory) nil
+                (expand-file-name "angelia-" (angelia-client--local-temp-dir)) nil
                 (let ((ext (file-name-extension ,filename t)))
                   (and ext (not (string-match-p "/" ext)) ext)))))
      (unwind-protect (progn ,@body)
@@ -578,7 +578,7 @@ empty that when they restart."
   "Implement `file-local-copy' for REMOTE on HOST, visited as FILENAME.
 `jka-compr' and `epa-file' read compressed and encrypted files through this."
   (let ((local (make-temp-file
-                (expand-file-name "angelia-" temporary-file-directory) nil
+                (expand-file-name "angelia-" (angelia-client--local-temp-dir)) nil
                 (file-name-extension filename t)))
         ok)
     (unwind-protect
@@ -944,15 +944,12 @@ status, input and signals work.  This is what lsp-mode's own clients use.  For
 commands that want a terminal, see `angelia-client--make-tty-process'."
   (if (angelia-client-files--wants-tty-p args)
       (angelia-client--make-tty-process host remote-dir args)
-    (let* ((command (mapconcat #'angelia-client--quote-arg
-                               (plist-get args :command) " "))
-           (dir (angelia-client--quote-dir remote-dir))
-           (default-directory temporary-file-directory)
+    (let* ((command (angelia-client--sh-command remote-dir (plist-get args :command)))
+           (default-directory (angelia-client--local-temp-dir))
            (args (copy-sequence args)))
       (setq args (plist-put args :command
                             (angelia-client--ssh-argv
-                             host (angelia-client--login-wrap-any
-                                   host (format "cd %s && exec %s" dir command)))))
+                             host (angelia-client--login-wrap-any host command))))
       (setq args (plist-put args :connection-type 'pipe))
       (setq args (plist-put args :file-handler nil))
       (apply #'make-process args))))
@@ -1174,14 +1171,15 @@ ARGS is (PROGRAM &optional INFILE BUFFER DISPLAY &rest CMDARGS)."
          (out-buf (car dest))
          (err-dest (cdr dest))
          (argv (cons program cmdargs))
+         (env (angelia-client--caller-env))
          (angelia-client--read-only
           (or (not process-file-side-effects)
               (angelia-client-git--query-p argv)))
-         (result (or (and (null stdin) (angelia-client-git--take host remote-dir argv))
+         (result (or (and (null stdin) (angelia-client-git--take host remote-dir argv env))
                      (progn
-                       (angelia-client-git--run-ahead host remote-dir argv)
+                       (angelia-client-git--run-ahead host remote-dir argv env)
                        (angelia-client--exec host argv
-                                             :cwd remote-dir :stdin stdin))))
+                                             :cwd remote-dir :stdin stdin :env env))))
          (exit (plist-get result :exit))
          (signal (plist-get result :signal))
          (stdout (plist-get result :stdout))
@@ -1210,17 +1208,15 @@ ARGS is (PROGRAM &optional INFILE BUFFER DISPLAY &rest CMDARGS)."
 
 (defun angelia-client-files--start-file-process (host remote-dir args)
   "Implement `start-file-process' for an angelia `default-directory'.
-ARGS is (NAME BUFFER PROGRAM &rest CMDARGS).  Returns a process object."
-  (let* ((name    (nth 0 args))
-         (buffer  (nth 1 args))
-         (program (nth 2 args))
-         (cmdargs (nthcdr 3 args))
-         (buf (cond ((null buffer) nil)
-                    ((bufferp buffer) buffer)
-                    ((stringp buffer) (get-buffer-create buffer))
-                    (t nil))))
-    (angelia-client--exec-async host (cons program cmdargs) buf name
-                                :cwd remote-dir)))
+ARGS is (NAME BUFFER PROGRAM &rest CMDARGS).  Returns a real process, which has
+a terminal when `process-connection-type' asks for one, as a local one would."
+  (let ((buffer (nth 1 args)))
+    (angelia-client-files--make-process
+     host remote-dir
+     (list :name (nth 0 args)
+           :buffer (if (stringp buffer) (get-buffer-create buffer) buffer)
+           :command (nthcdr 2 args)
+           :connection-type (if process-connection-type 'pty 'pipe)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Main dispatcher + registration.
@@ -1498,7 +1494,7 @@ Unrecognized operations fall through to the default handler chain."
       ;; chdir, but pointing at the local /tmp is what TRAMP does and works
       ;; in practice -- the buffer's logical default-directory remains
       ;; angelia, only the OS-level cwd of the process tree falls back.
-      temporary-file-directory)
+      (angelia-client--local-temp-dir))
      ((eq operation 'temporary-file-directory)
       (angelia-client-files--make-path host "/tmp/"))
      ((eq operation 'make-nearby-temp-file)

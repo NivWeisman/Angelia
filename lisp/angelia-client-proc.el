@@ -346,10 +346,46 @@ underlying CMD alive only when there is one)."
   :type 'integer
   :group 'angelia)
 
+(defun angelia-client--caller-env ()
+  "Return the environment variables that the caller has bound around us.
+An alist of (NAME . VALUE), where VALUE nil means unset.  `process-environment'
+passes them to a local process; git's GIT_INDEX_FILE is one that must not get
+lost.  What belongs to this machine, and everything Emacs was started with, is
+left out."
+  (let ((global (default-toplevel-value 'process-environment))
+        seen env)
+    (unless (eq global process-environment)
+      (dolist (entry process-environment)
+        (when (string-match
+               "\\`\\([A-Za-z_][A-Za-z0-9_]*\\)\\(=\\(\\(?:.\\|\n\\)*\\)\\)?\\'" entry)
+          (let ((name (match-string 1 entry))
+                (value (and (match-beginning 2) (match-string 3 entry))))
+            (unless (or (member name seen)
+                        (member entry global)
+                        (member name '("PATH" "HOME" "PWD" "SHELL" "TMPDIR")))
+              (push (cons name value) env))
+            (push name seen)))))
+    (nreverse env)))
+
+(defun angelia-client--env-table (env)
+  "Return ENV, an alist of variables, in the form the server takes."
+  (let ((table (make-hash-table :test #'equal)))
+    (pcase-dolist (`(,name . ,value) env)
+      (puthash name value table))
+    table))
+
+(defun angelia-client--env-script ()
+  "Return sh commands that set `angelia-client--caller-env'; no single quotes."
+  (mapconcat (pcase-lambda (`(,name . ,value))
+               (if value
+                   (format "export %s=%s; " name (angelia-client--quote-arg value))
+                 (format "unset %s; " name)))
+             (angelia-client--caller-env) ""))
+
 (cl-defun angelia-client--exec (host argv &key cwd env stdin timeout)
   "Run ARGV on HOST without a PTY; return a plist (:exit N :stdout S :stderr S).
-ARGV is a list of strings.  CWD is the remote working directory.  ENV is a
-plist or alist of extra variables.  STDIN, when non-nil, is a string of
+ARGV is a list of strings.  CWD is the remote working directory.  ENV is an
+alist of variables, as `angelia-client--caller-env' returns.  STDIN, when non-nil, is a string of
 bytes piped to the process's stdin.  Output is buffered and returned as
 unibyte strings; for unbounded output use the async path instead."
   (let* ((conn (angelia-client-connection host))
@@ -359,12 +395,7 @@ unibyte strings; for unbounded output use the async path instead."
          (exit-info nil))
     (puthash "argv" (vconcat argv) params)
     (when cwd (puthash "cwd" cwd params))
-    (when env
-      (let ((h (make-hash-table :test #'equal)))
-        (cl-loop for (k v) on env by #'cddr
-                 do (puthash (if (keywordp k) (substring (symbol-name k) 1) k)
-                             v h))
-        (puthash "env" h params)))
+    (when env (puthash "env" (angelia-client--env-table env) params))
     (when stdin
       (let ((bytes (if (multibyte-string-p stdin)
                        (encode-coding-string stdin 'utf-8 t)
@@ -409,99 +440,6 @@ unibyte strings; for unbounded output use the async path instead."
               :stdout stdout
               :stderr stderr)))))
 
-(defun angelia-client--finish-process (proc info)
-  "End PROC, which stands for a remote process, as INFO, its exit event, says.
-Its sentinel gets the message it would get for a local process."
-  (let* ((code (plist-get info :code))
-         (sig (plist-get info :signal))
-         (s (process-sentinel proc))
-         (event (cond ((and sig (not (eq sig :null))) (format "signal %s\n" sig))
-                      ((and (integerp code) (zerop code)) "finished\n")
-                      (t (format "exited abnormally with code %S\n" code)))))
-    (process-put proc 'angelia-exit-code (and (integerp code) code))
-    (process-put proc 'angelia-signal sig)
-    ;; Or the sentinel would run twice.
-    (set-process-sentinel proc #'ignore)
-    (when (process-live-p proc)
-      (ignore-errors (delete-process proc)))
-    (set-process-sentinel proc s)
-    (when s
-      (condition-case err
-          (funcall s proc event)
-        (error (angelia-client--log-error "remote process sentinel" err))))))
-
-(cl-defun angelia-client--exec-async (host argv buffer name
-                                           &key cwd env filter sentinel
-                                           coding)
-  "Spawn ARGV on HOST asynchronously; return a process-like handle.
-The handle is a real `make-pipe-process' whose data is fed from remote
-session events.  FILTER and SENTINEL are wired exactly as on a local
-process: when bytes arrive we call FILTER (or the default inserter into
-BUFFER); on `exit' we call SENTINEL with a TRAMP/Emacs-shaped event
-string and delete the pipe (so `process-status' flips to closed and
-`process-exit-status' on it is meaningful)."
-  (let* ((conn (angelia-client-connection host))
-         (proc (make-pipe-process
-                :name name
-                :buffer buffer
-                :noquery t
-                :coding (or coding 'binary)))
-         (params (make-hash-table :test #'equal)))
-    (when filter (set-process-filter proc filter))
-    (when sentinel (set-process-sentinel proc sentinel))
-    (puthash "argv" (vconcat argv) params)
-    (when cwd (puthash "cwd" cwd params))
-    (when env
-      (let ((h (make-hash-table :test #'equal)))
-        (cl-loop for (k v) on env by #'cddr
-                 do (puthash (if (keywordp k) (substring (symbol-name k) 1) k)
-                             v h))
-        (puthash "env" h params)))
-    (let* ((result (angelia-client--request conn 'proc/exec params))
-           (session (plist-get result :session))
-           (pid (plist-get result :pid)))
-      (unless (stringp session)
-        (signal 'angelia-client-session-error
-                (list :host host :method 'proc/exec :result result)))
-      (process-put proc 'angelia-host host)
-      (process-put proc 'angelia-session session)
-      (process-put proc 'angelia-pid pid)
-      ;; Deferred: callers set the sentinel or filter after this returns, and
-      ;; the output and exit of a fast command may have arrived already.  Until
-      ;; it is registered, the session's events stay queued.
-      (angelia-client--defer
-       #'angelia-client-register-session
-       conn session
-       (lambda (kind p)
-         (pcase kind
-           ((or "stdout" "stderr")
-                          (let ((bytes (base64-decode-string
-                                        (plist-get p :data)))
-                                (f (process-filter proc)))
-                            (if f
-                                (condition-case err
-                                    (funcall f proc bytes)
-                                  (error
-                                   (angelia-client--log-error
-                                    "exec-async filter" err)))
-                              (let ((buf (process-buffer proc)))
-                                (when (buffer-live-p buf)
-                                  (with-current-buffer buf
-                                    (let ((m (process-mark proc)))
-                                      (save-excursion
-                                        (goto-char (or (marker-position m)
-                                                       (point-max)))
-                                        (insert bytes)
-                                        (set-marker m (point))))))))))
-                         ("exit"
-                          (angelia-client--finish-process proc p))))
-       (lambda (_p) nil))
-      proc)))
-
-(defun angelia-client--exec-process-exit-status (proc)
-  "Return PROC's effective exit status (the one our sentinel recorded)."
-  (or (process-get proc 'angelia-exit-code) -1))
-
 ;; ---------------------------------------------------------------------------
 ;; Terminals for other packages.
 ;;
@@ -515,37 +453,35 @@ string and delete the pipe (so `process-status' flips to closed and
 ;;   that server, and the local process only stands for it: `cat' on a raw pty,
 ;;   which hands what is typed back to us.  Output goes straight to its filter.
 
+(defun angelia-client--sh-command (dir command)
+  "Return the sh command that runs COMMAND, a list, in the remote DIR.
+The caller's environment variables are passed on.  Contains no single quotes and
+no newlines, for csh; see `angelia-client--login-wrap'."
+  (let ((rest (format "%scd %s && exec %s" (angelia-client--env-script)
+                      (angelia-client--quote-dir dir)
+                      (mapconcat #'angelia-client--quote-arg command " "))))
+    (if (string-search "$angelia_nl" rest)
+        (concat "angelia_nl=$(printf \"\\012.\"); angelia_nl=${angelia_nl%.}; " rest)
+      rest)))
+
 (defun angelia-client--tty-command (dir command)
-  "Return the sh command that runs COMMAND, a list, in the remote DIR on a pty.
-Environment variables that the caller has bound locally are passed on, as
-`process-environment' would do for a local process.  Contains no single quotes."
-  (let ((global (default-toplevel-value 'process-environment))
-        seen env)
-    (dolist (entry process-environment)
-      (when (string-match "\\`\\([A-Za-z_][A-Za-z0-9_]*\\)\\(=\\(\\(?:.\\|\n\\)*\\)\\)?\\'"
-                          entry)
-        (let ((name (match-string 1 entry))
-              (value (and (match-beginning 2) (match-string 3 entry))))
-          (unless (or (member name seen)
-                      (member entry global)
-                      ;; What these say is about this machine.
-                      (member name '("PATH" "HOME" "PWD" "SHELL" "TMPDIR")))
-            (push (if value
-                      (format "export %s=%s; " name (angelia-client--quote-arg value))
-                    (format "unset %s; " name))
-                  env))
-          (push name seen))))
-    (concat
-     ;; As Emacs sets up a local pty.
-     "stty -echo -onlcr 2>/dev/null; "
-     (apply #'concat (nreverse env))
-     (format "cd %s && exec %s" (angelia-client--quote-dir dir)
-             (mapconcat #'angelia-client--quote-arg command " ")))))
+  "Like `angelia-client--sh-command' with DIR and COMMAND, but for a pty."
+  ;; As Emacs sets up a local pty.
+  (concat "stty -echo -onlcr 2>/dev/null; "
+          (angelia-client--sh-command dir command)))
 
 (defun angelia-client--quote-arg (arg)
-  "Quote ARG for sh without using single quotes; see `angelia-client--login-wrap'."
-  (replace-regexp-in-string "\\\\?'" "\"$(printf \"\\\\047\")\""
-                            (shell-quote-argument arg) t t))
+  "Quote ARG for `angelia-client--sh-command', without single quotes or newlines."
+  (if (equal arg "")
+      "\"\""
+    (mapconcat (lambda (line)
+                 (if (equal line "")
+                     ""
+                   (replace-regexp-in-string
+                    "\\\\?'" "\"$(printf \"\\\\047\")\""
+                    (shell-quote-argument line) t t)))
+               (split-string arg "\n")
+               "\"$angelia_nl\"")))
 
 (defun angelia-client--quote-dir (dir)
   "Quote the remote directory DIR for sh, leaving a leading ~ to it."
@@ -558,7 +494,7 @@ Environment variables that the caller has bound locally are passed on, as
 (defun angelia-client--make-tty-process (host dir args)
   "Implement `make-process' with ARGS, its plist, on a pty in DIR on HOST."
   (let* ((command (angelia-client--tty-command dir (plist-get args :command)))
-         (default-directory temporary-file-directory)
+         (default-directory (angelia-client--local-temp-dir))
          (args (copy-sequence args))
          (conn (or (angelia-client--existing-live-connection host)
                    (and angelia-client-persistent-server
@@ -596,12 +532,41 @@ Environment variables that the caller has bound locally are passed on, as
 
 (advice-add 'set-process-window-size :after #'angelia-client--note-window-size)
 
+(defconst angelia-client--stand-in
+  (concat "f=$1; end() { read -r how <\"$f\"; rm -f \"$f\"; kill $! 2>/dev/null; eval \"$how\"; }; "
+          "stty raw -echo; exec 3<&0; cat <&3 >&2 & "
+          "trap end URG; [ -e \"$f\" ] && end; wait")
+  "Script of the local process that stands for one on the detached server.
+It hands back what is typed, and ends as the file $1 says once that exists.  The
+signal that announces the file is one that does no harm before the trap is set.")
+
+(defun angelia-client--finish-process (proc info)
+  "End PROC, a stand-in, the way INFO, the exit event of the remote one, says.
+It really exits with that status, so that everything Emacs or a package asks
+about the process is right."
+  (let ((code (plist-get info :code))
+        (sig (plist-get info :signal))
+        (file (process-get proc 'angelia-end-file))
+        (default-directory (angelia-client--local-temp-dir)))
+    (when (process-live-p proc)
+      (let ((new (concat file ".new")))
+        (write-region (cond ((integerp code) (format "exit %d\n" code))
+                            ((and (stringp sig)
+                                  (string-match-p "\\`[A-Z0-9]+\\'" sig))
+                             (format "ulimit -c 0; kill -%s $$; exit 255\n" sig))
+                            (t "exit 255\n"))
+                      nil new nil 'silent)
+        (rename-file new file t))
+      (signal-process proc 'SIGURG))))
+
 (defun angelia-client--make-detached-tty (conn command args)
   "Run COMMAND on a pty of the detached server behind CONN.
 Return a local process that stands for it, made with ARGS."
   (let* ((host (angelia-client--conn-host conn))
          (name (plist-get args :name))
          (params (make-hash-table :test #'equal))
+         (end-file (make-temp-name
+                    (expand-file-name "angelia-end-" (angelia-client--local-temp-dir))))
          session started ended
          (typed (make-pipe-process
                  :name (format "%s input" name) :noquery t :coding 'binary
@@ -616,7 +581,8 @@ Return a local process that stands for it, made with ARGS."
          (proc (progn
                  (setq args (plist-put args :stderr typed))
                  (setq args (plist-put args :command
-                                       '("/bin/sh" "-c" "stty raw -echo; exec cat >&2")))
+                                       (list "/bin/sh" "-c" angelia-client--stand-in
+                                             "sh" end-file)))
                  (apply #'make-process args))))
     (condition-case err
         (progn
@@ -629,6 +595,7 @@ Return a local process that stands for it, made with ARGS."
        (signal (car err) (cdr err))))
     (process-put proc 'angelia-host host)
     (process-put proc 'angelia-session session)
+    (process-put proc 'angelia-end-file end-file)
     (process-put proc 'angelia-resize
                  (lambda (rows cols _again)
                    (let ((p (make-hash-table :test #'equal)))

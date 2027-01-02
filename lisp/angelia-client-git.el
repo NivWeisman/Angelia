@@ -29,19 +29,20 @@
        (or (not (equal (nth 2 argv) "symbolic-ref")) (= (length argv) 4))))
 
 (defvar angelia-client-git--ahead (make-hash-table :test #'equal)
-  "Map (HOST DIRECTORY . ARGV) to a command that was sent ahead of its use.
+  "Map (HOST DIRECTORY ENV ARGV) to a command that was sent ahead of its use.
 The value is a plist :conn :generation :time :run, where :run is a cons whose car
 becomes the result, in the form `angelia-client--exec' returns, or `failed'.")
 
-(defun angelia-client-git--send (host dir argv)
-  "Start ARGV in DIR on HOST without waiting for it."
+(defun angelia-client-git--send (host dir argv env)
+  "Start ARGV in DIR on HOST, with the variables ENV, without waiting for it."
   (let* ((conn (angelia-client-connection host))
          (params (make-hash-table :test #'equal))
          (run (list nil))
          stdout stderr)
     (puthash "argv" (vconcat argv) params)
     (puthash "cwd" dir params)
-    (puthash (cons host (cons dir argv))
+    (when env (puthash "env" (angelia-client--env-table env) params))
+    (puthash (list host dir env argv)
              (list :conn conn :generation angelia-client--generation
                    :time (float-time) :run run)
              angelia-client-git--ahead)
@@ -65,8 +66,9 @@ becomes the result, in the form `angelia-client--exec' returns, or `failed'.")
         #'ignore))
      :error-fn (lambda (_) (setcar run 'failed)))))
 
-(defun angelia-client-git--run-ahead (host dir argv)
-  "Send what VC runs next on HOST if ARGV, about to run in DIR, is its first step."
+(defun angelia-client-git--run-ahead (host dir argv env)
+  "Send what VC runs next on HOST if ARGV, about to run in DIR, is its first step.
+VC runs all of them with the same ENV."
   (pcase argv
     (`("git" "--no-pager" "ls-files" "-c" "-z" "--" ,name)
      (clrhash angelia-client-git--ahead)
@@ -84,13 +86,13 @@ becomes the result, in the form `angelia-client--exec' returns, or `failed'.")
                     (,file-dir "rev-parse" "HEAD")
                     (,file-dir "symbolic-ref" "HEAD")))
                (angelia-client-git--send host where
-                                         `("git" "--no-pager" ,@args)))
+                                         `("git" "--no-pager" ,@args) env))
            (error (angelia-client--log-error "git run-ahead" err))))))))
 
-(defun angelia-client-git--take (host dir argv)
-  "Return the result of ARGV in DIR on HOST if it was sent ahead, or nil.
+(defun angelia-client-git--take (host dir argv env)
+  "Return the result of ARGV in DIR with ENV on HOST if it was sent ahead, or nil.
 Each result is used once, and only while nothing has changed since."
-  (let* ((key (cons host (cons dir argv)))
+  (let* ((key (list host dir env argv))
          (entry (gethash key angelia-client-git--ahead))
          (conn (plist-get entry :conn))
          (run (plist-get entry :run)))

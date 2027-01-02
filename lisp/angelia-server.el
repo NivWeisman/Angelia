@@ -1796,7 +1796,7 @@ because it has been daemonised by its backend."
 PARAMS keys (all but `argv' optional):
   argv   vector of strings -- argv[0] is the program, rest are args.
   cwd    working directory.
-  env    hash-table of extra environment variables.
+  env    hash-table of extra environment variables; null unsets one.
   stdin  base64-encoded bytes written to the process's stdin and EOF'd.
 
 Returns `{session, pid}'.  Emits these `session/event' notifications:
@@ -1821,7 +1821,9 @@ the two streams can be reported separately."
             (if (hash-table-p env)
                 (let ((envs (copy-sequence process-environment)))
                   (maphash (lambda (k v)
-                             (push (format "%s=%s" k v) envs))
+                             (push (if (stringp v) (format "%s=%s" k v)
+                                     k) ; unset
+                                   envs))
                            env)
                   envs)
               process-environment))
