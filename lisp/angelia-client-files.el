@@ -15,6 +15,7 @@
 (require 'angelia-client)
 (require 'angelia-client-proc)
 (require 'angelia-client-git)
+(require 'angelia-client-magit)
 ;; `filenotify' gives us `file-notify-callback', the entry point that feeds
 ;; remote change events back into Emacs's watch machinery (auto-revert, etc.).
 (require 'filenotify)
@@ -841,7 +842,11 @@ look like \"no such file\"."
         (car hit)
       (let ((params (angelia-client-files--params "path" remote)))
         (when near (puthash "near" near params))
-        (let ((stat (angelia-client-call host 'file/stat params)))
+        (let ((stat (if (or fresh near)
+                        (angelia-client-call host 'file/stat params)
+                      (angelia-client-magit--stat
+                       host remote
+                       (lambda () (angelia-client-call host 'file/stat params))))))
           (angelia-client-files--learn-near host (plist-get stat :near))
           (angelia-client-files--cache-put angelia-client-files--stat-cache
                                            (cons host remote) stat))))))
@@ -942,6 +947,8 @@ A separate stderr needs pipes: a remote terminal has only one stream."
 Runs the command over an ssh session of its own, so the caller gets a real process whose
 status, input and signals work.  This is what lsp-mode's own clients use.  For
 commands that want a terminal, see `angelia-client--make-tty-process'."
+  ;; The command may change files.
+  (angelia-client--note-change)
   (if (angelia-client-files--wants-tty-p args)
       (angelia-client--make-tty-process host remote-dir args)
     (let* ((command (angelia-client--sh-command remote-dir (plist-get args :command)))
@@ -1178,8 +1185,13 @@ ARGS is (PROGRAM &optional INFILE BUFFER DISPLAY &rest CMDARGS)."
          (result (or (and (null stdin) (angelia-client-git--take host remote-dir argv env))
                      (progn
                        (angelia-client-git--run-ahead host remote-dir argv env)
-                       (angelia-client--exec host argv
-                                             :cwd remote-dir :stdin stdin :env env))))
+                       (let ((run (lambda ()
+                                    (angelia-client--exec
+                                     host argv
+                                     :cwd remote-dir :stdin stdin :env env))))
+                         (if stdin (funcall run)
+                           (angelia-client-magit--exec
+                            host remote-dir argv env run))))))
          (exit (plist-get result :exit))
          (signal (plist-get result :signal))
          (stdout (plist-get result :stdout))
@@ -1496,7 +1508,9 @@ Unrecognized operations fall through to the default handler chain."
       ;; angelia, only the OS-level cwd of the process tree falls back.
       (angelia-client--local-temp-dir))
      ((eq operation 'temporary-file-directory)
-      (angelia-client-files--make-path host "/tmp/"))
+      (if angelia-client-magit--errors-here
+          (angelia-client--local-temp-dir)
+        (angelia-client-files--make-path host "/tmp/")))
      ((eq operation 'make-nearby-temp-file)
       ;; (make-nearby-temp-file PREFIX &optional DIR-FLAG SUFFIX) -- create
       ;; a temp file living on the same host as the surrounding code so

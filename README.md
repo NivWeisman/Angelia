@@ -61,6 +61,10 @@ Magit, VC, diff-hl and git-timemachine work in remote directories, with the git 
 host. Commit messages are edited in your local Emacs, and when git asks for a password,
 so does Magit.
 
+To be fast on distant hosts, Angelia sends what Magit asked at the last refresh again at
+the start of the next one, all at once: about 30 short git commands that change nothing.
+To turn this off, set `angelia-client-magit-send-ahead` to nil.
+
 Staging a hunk with diff-hl (`diff-hl-stage-current-hunk`) does not work: it gives the
 remote git the name of a local file. Use Magit for that.
 
