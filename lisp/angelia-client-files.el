@@ -885,45 +885,87 @@ FRESH bypasses the cache; ID-FORMAT is as for `file-attributes'."
 ;; it looks for, and lsp-mode looks for all the servers it knows.
 
 (defvar angelia-client-files--path-indexes (make-hash-table :test #'equal)
-  "Map HOST to (TIME PATH-LIST . DIRS), DIRS mapping directory to a name set.")
+  "Map HOST to (TIME . DIRS), DIRS mapping PATH directories to sets of names.")
+
+(defvar angelia-client-files--paths (make-hash-table :test #'equal)
+  "Map (HOST . DIRECTORY) to (TIME . PATH-LIST), the PATH of programs run there.")
 
 (defconst angelia-client-files--path-index-seconds 30
   "Seconds before the index of the remote PATH is fetched again.")
 
-(defun angelia-client-files--path-index (host)
-  "Return (PATH-LIST . DIRS) for HOST, fetching it when missing or old."
-  (let ((entry (gethash host angelia-client-files--path-indexes)))
-    (unless (and entry (< (- (float-time) (car entry))
-                          angelia-client-files--path-index-seconds))
-      (let* ((resp (angelia-client-call host 'server/path-index))
-             (dirs (make-hash-table :test #'equal)))
-        (cl-loop for (dir names) on (plist-get resp :dirs) by #'cddr
-                 do (let ((set (make-hash-table :test #'equal)))
-                      (mapc (lambda (n) (puthash n t set)) names)
-                      (puthash (substring (symbol-name dir) 1) set dirs)))
-        (setq entry (cons (float-time)
-                          (cons (append (plist-get resp :path) nil) dirs)))
-        (puthash host entry angelia-client-files--path-indexes)))
-    (cdr entry)))
+(defconst angelia-client-files--env-wait-seconds 120
+  "Seconds to wait for a project environment before PATH is taken without it.")
+
+(defun angelia-client-files--indexed (key table)
+  "Return the value of KEY in TABLE, one of the two above, unless it is old."
+  (when-let ((entry (gethash key table)))
+    (and (< (- (float-time) (car entry)) angelia-client-files--path-index-seconds)
+         (cdr entry))))
+
+(defun angelia-client-files--fetch-path (host dir mode)
+  "Return the answer to `server/path-index' for DIR on HOST.
+MODE is as for `angelia-client-env--mode'.  Waits for the project environment."
+  (let* ((params (angelia-client-files--params "cwd" dir))
+         resp)
+    (when mode (puthash "project-env" mode params))
+    (when (angelia-client-files--indexed host angelia-client-files--path-indexes)
+      (puthash "known" t params))
+    (setq resp (angelia-client-call host 'server/path-index params))
+    (if-let ((session (plist-get resp :session)))
+        (let ((conn (angelia-client-connection host)) done)
+          (angelia-client-register-session
+           conn session
+           (lambda (kind p) (when (equal kind "env") (angelia-client-env--event host p)))
+           (lambda (_) (setq done t)))
+          (condition-case nil
+              (angelia-client--await-session
+               conn (lambda () done) angelia-client-files--env-wait-seconds
+               "project environment"
+               (lambda () (angelia-client-close-session host session)))
+            (angelia-client-timeout nil))
+          (angelia-client-files--fetch-path host dir "ready"))
+      resp)))
+
+(defun angelia-client-files--exec-path (host dir)
+  "Return the PATH of programs run in DIR on HOST as a list.
+Also index what is in it, for `angelia-client-files--executable-p'."
+  (let ((key (cons host (and angelia-client-project-env dir))))
+    (or (and (angelia-client-files--indexed host angelia-client-files--path-indexes)
+             (angelia-client-files--indexed key angelia-client-files--paths))
+        (let* ((resp (angelia-client-files--fetch-path
+                      host dir (angelia-client-env--mode)))
+               (path (append (plist-get resp :path) nil))
+               (dirs (or (angelia-client-files--indexed
+                          host angelia-client-files--path-indexes)
+                         (cdr (puthash host (cons (float-time)
+                                                  (make-hash-table :test #'equal))
+                                       angelia-client-files--path-indexes)))))
+          (cl-loop for (d names) on (plist-get resp :dirs) by #'cddr
+                   do (let ((set (make-hash-table :test #'equal)))
+                        (mapc (lambda (n) (puthash n t set)) names)
+                        (puthash (substring (symbol-name d) 1) set dirs)))
+          (puthash key (cons (float-time) path) angelia-client-files--paths)
+          path))))
 
 (defun angelia-client-files--executable-p (host remote)
   "Implement `file-executable-p' for REMOTE on HOST.
 Files directly in a PATH directory are answered from the index once there is
 one; `exec-path', which every search starts with, fetches it."
-  (let* ((entry (gethash host angelia-client-files--path-indexes))
+  (let* ((dirs (angelia-client-files--indexed host angelia-client-files--path-indexes))
          (slash (string-match "/[^/]*\\'" remote))
-         (names (and entry slash
-                     (< (- (float-time) (car entry))
-                        angelia-client-files--path-index-seconds)
-                     (gethash (substring remote 0 slash) (cddr entry)))))
+         (names (and dirs slash (gethash (substring remote 0 slash) dirs))))
     (if (and names (< (1+ slash) (length remote)))
         (gethash (substring remote (1+ slash)) names)
       (angelia-client-files--stat-p host remote :executable))))
 
 (defun angelia-client-files--forget-host (host)
   "Drop what was indexed about HOST; run after every (re)connect."
-  (remhash host angelia-client-files--path-indexes))
+  (remhash host angelia-client-files--path-indexes)
+  (maphash (lambda (key _) (when (equal host (car key))
+                             (remhash key angelia-client-files--paths)))
+           angelia-client-files--paths))
 
+(add-hook 'angelia-client-env-reload-functions #'angelia-client-files--forget-host)
 (add-hook 'angelia-client-after-connect-functions
           #'angelia-client-files--forget-host)
 
@@ -944,6 +986,7 @@ status, input and signals work.  This is what lsp-mode's own clients use.  For
 commands that want a terminal, see `angelia-client--make-tty-process'."
   (if (angelia-client-files--wants-tty-p args)
       (angelia-client--make-tty-process host remote-dir args)
+    (angelia-client-env--check host remote-dir)
     (let* ((command (mapconcat #'angelia-client--quote-arg
                                (plist-get args :command) " "))
            (dir (angelia-client--quote-dir remote-dir))
@@ -952,7 +995,9 @@ commands that want a terminal, see `angelia-client--make-tty-process'."
       (setq args (plist-put args :command
                             (angelia-client--ssh-argv
                              host (angelia-client--login-wrap-any
-                                   host (format "cd %s && exec %s" dir command)))))
+                                   host (format "cd %s && { %sexec %s; }" dir
+                                                (angelia-client-env--shell-prefix)
+                                                command)))))
       (setq args (plist-put args :connection-type 'pipe))
       (setq args (plist-put args :file-handler nil))
       (apply #'make-process args))))
@@ -1369,7 +1414,7 @@ Unrecognized operations fall through to the default handler chain."
       (let ((type (car (angelia-client-files--file-attributes host remote))))
         (and (stringp type) type)))
      ((eq operation 'exec-path)
-      (append (car (angelia-client-files--path-index host)) nil))
+      (copy-sequence (angelia-client-files--exec-path host remote-dir)))
      ((eq operation 'make-process)
       (angelia-client-files--make-process host remote-dir args))
      ((eq operation 'file-equal-p)

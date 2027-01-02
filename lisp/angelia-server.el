@@ -550,6 +550,262 @@ People type passwords there."
             (secure-hash 'sha1 (current-buffer))))))
 
 ;; ---------------------------------------------------------------------------
+;; Project environments.
+;;
+;; A project can choose its tools and variables with direnv (.envrc), mise
+;; (mise.toml, .tool-versions) or asdf (.tool-versions).  Shells load these through
+;; their hooks; here the programs we start get the same.  direnv and mise only load
+;; files the user has allowed, and that stays their decision.
+;;
+;; Loading can take long (direnv with nix), so it never blocks the server: whoever
+;; needs the environment passes a function to `angelia-server--with-env'.
+
+(defconst angelia-server--env-script
+  "angelia_env() { local d=$PWD a= e= m= r=0 f s; while :; do \
+[ -e \"$d/.envrc\" ] && e=1; [ -e \"$d/.tool-versions\" ] && a=1; \
+for f in mise.toml .mise.toml mise.local.toml .mise.local.toml mise/config.toml .mise/config.toml .config/mise.toml .config/mise/config.toml; do \
+[ -e \"$d/$f\" ] && m=1; done; \
+[ -n \"$d\" ] || break; d=${d%/*}; done; \
+if [ -n \"$a\" ]; then s=${ASDF_DATA_DIR:-$HOME/.asdf}/shims; f=${ASDF_DIR:-$HOME/.asdf}/bin; \
+if [ -d \"$s\" ]; then case \":$PATH:\" in *\":$s:\"*) ;; *) PATH=$s:$PATH;; esac; \
+command -v asdf >/dev/null || PATH=$PATH:$f; export PATH; fi; fi; \
+if [ -n \"$a$m\" ]; then f=$(command -v mise || command -v \"$HOME/.local/bin/mise\"); \
+if [ -n \"$f\" ]; then s=$(\"$f\" env -s bash) || r=1; eval \"$s\"; fi; fi; \
+if [ -n \"$e\" ] && command -v direnv >/dev/null; then s=$(direnv export bash) || r=1; eval \"$s\"; fi; \
+return $r; }"
+  "Shell function that loads the environment of the project around $PWD.
+Returns non-zero if a tool failed.  The client has the same text, for programs that
+it starts through ssh: edit both together.  Like every command that goes through
+a login shell, it has no single quotes, newlines or exclamation marks (csh).")
+
+(defconst angelia-server--env-markers
+  '(".envrc" ".tool-versions" "mise.toml" ".mise.toml" "mise.local.toml"
+    ".mise.local.toml" "mise/config.toml" ".mise/config.toml" ".config/mise.toml"
+    ".config/mise/config.toml")
+  "Files that define a project environment, as in `angelia-server--env-script'.")
+
+(defconst angelia-server--env-retry-seconds 10
+  "Seconds before an environment that failed to load is tried again.")
+
+(defconst angelia-server--env-limit-seconds 600
+  "Seconds after which loading an environment is given up.")
+
+(cl-defstruct (angelia-server--env (:constructor angelia-server--env-create))
+  "The environment of the project in directory ROOT."
+  root
+  base                          ; `process-environment' it was made from
+  markers                       ; alist of marker files and their stamps
+  watches                       ; the same for other files it depends on
+  environment                   ; what programs get, or nil before the first load
+  error                         ; what went wrong, or nil
+  time                          ; when it was loaded
+  process                       ; while loading
+  waiters)                      ; functions to call then, last one first
+
+(defvar angelia-server--envs (make-hash-table :test #'equal)
+  "Map the root directory of a project to its `angelia-server--env'.")
+
+(defun angelia-server--env-stamp (file)
+  "Return (FILE . STAMP), where STAMP changes whenever the contents of FILE do."
+  (let ((attrs (file-attributes (file-truename file))))
+    (list file (file-attribute-modification-time attrs)
+          (file-attribute-size attrs)
+          (file-attribute-inode-number attrs))))
+
+(defun angelia-server--env-find-markers (dir)
+  "Return the stamps of all marker files in DIR and above, nearest first."
+  (let ((dir (file-name-as-directory (expand-file-name dir)))
+        found parent)
+    (while dir
+      (dolist (name angelia-server--env-markers)
+        (let ((file (concat dir name)))
+          (when (file-exists-p file)
+            (push (cons dir (angelia-server--env-stamp file)) found))))
+      (setq parent (file-name-directory (directory-file-name dir))
+            dir (and (not (equal parent dir)) parent)))
+    (nreverse found)))
+
+(defun angelia-server--env-fresh-p (env markers)
+  "Return non-nil when ENV is loaded and still right, given MARKERS."
+  (and (angelia-server--env-time env)
+       (equal markers (angelia-server--env-markers env))
+       (equal process-environment (angelia-server--env-base env))
+       (or (null (angelia-server--env-error env))
+           (< (- (float-time) (angelia-server--env-time env))
+              angelia-server--env-retry-seconds))
+       (cl-every (lambda (w) (equal w (angelia-server--env-stamp (car w))))
+                 (angelia-server--env-watches env))))
+
+(defun angelia-server--env-direnv-watches (environment)
+  "Return the files that direnv watches according to ENVIRONMENT.
+They are in DIRENV_WATCHES: JSON, compressed, in URL-safe base64."
+  (ignore-errors
+    (let* ((process-environment environment)
+           (value (getenv "DIRENV_WATCHES")))
+      (when (and value (fboundp 'zlib-available-p) (zlib-available-p))
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (insert (base64-decode-string (string-trim-right value "=+") t))
+          (when (zlib-decompress-region (point-min) (point-max))
+            (delq nil (mapcar (lambda (w) (or (gethash "path" w) (gethash "Path" w)))
+                              (json-parse-string (buffer-string))))))))))
+
+(defun angelia-server--env-mise-directories (environment)
+  "Return the directories that change when mise installs a tool in ENVIRONMENT.
+It leaves out tools that are not installed yet."
+  (let* ((process-environment environment)
+         (dir (expand-file-name
+               "installs" (or (getenv "MISE_DATA_DIR")
+                              (expand-file-name "mise" (or (getenv "XDG_DATA_HOME")
+                                                           "~/.local/share"))))))
+    (cons dir (ignore-errors
+                (directory-files dir t directory-files-no-dot-files-regexp)))))
+
+(defun angelia-server--env-parse (bytes base)
+  "Return the environment in BYTES, NAME=VALUE entries that end in a null byte.
+Exported shell functions are not among them; take those from BASE."
+  (append
+   (cl-remove-if (lambda (entry)
+                   (string-match-p "\\`\\(_\\|SHLVL\\|PWD\\|OLDPWD\\)=" entry))
+                 (split-string bytes "\0" t))
+   (cl-remove-if-not (lambda (entry) (string-prefix-p "BASH_FUNC_" entry)) base)))
+
+(defun angelia-server--env-loaded (env bytes ok errors)
+  "Store the outcome of loading ENV and go on with what waits for it.
+BYTES is the environment, OK whether all tools succeeded and ERRORS what they
+printed."
+  (let ((new (angelia-server--env-parse bytes (angelia-server--env-base env)))
+        (waiters (nreverse (angelia-server--env-waiters env))))
+    (setf (angelia-server--env-environment env)
+          (or new (angelia-server--env-base env))
+          (angelia-server--env-watches env)
+          (mapcar #'angelia-server--env-stamp
+                  (append (mapcar (lambda (m)
+                                    (concat (file-name-directory (car m)) ".env"))
+                                  (angelia-server--env-markers env))
+                          (angelia-server--env-mise-directories new)
+                          (angelia-server--env-direnv-watches new)))
+          (angelia-server--env-error env)
+          (unless ok
+            ;; direnv colours its messages.
+            (let ((text (string-trim
+                         (replace-regexp-in-string "\e\\[[0-9;]*m" "" errors))))
+              (if (string-empty-p text) "loading failed" text)))
+          (angelia-server--env-time env) (float-time)
+          (angelia-server--env-process env) nil
+          (angelia-server--env-waiters env) nil)
+    (angelia-server--log "env: root=%s ok=%s stderr=%s"
+                         (angelia-server--env-root env) ok
+                         (angelia-server--truncate errors 500))
+    (dolist (fn waiters)
+      (condition-case err (funcall fn env)
+        (error (angelia-server--log-error err))))))
+
+(defun angelia-server--env-load (env markers)
+  "Start loading ENV, whose marker files are MARKERS."
+  (let* ((root (angelia-server--env-root env))
+         (start (current-time))
+         (default-directory root)
+         (out '()) (err '())
+         (stderr (make-pipe-process
+                  :name "angelia-env-stderr" :noquery t :coding 'utf-8
+                  :filter (lambda (_p text) (push text err))
+                  :sentinel #'ignore)))
+    (angelia-server--log "env: loading root=%s" root)
+    (setf (angelia-server--env-base env) (copy-sequence process-environment)
+          (angelia-server--env-markers env) markers)
+    (condition-case failure
+        (let (timer)
+          (setf (angelia-server--env-process env)
+                (make-process
+                 :name "angelia-env" :noquery t :coding 'binary
+                 :connection-type 'pipe :stderr stderr
+                 :command
+                 (list "bash" "-c"
+                       (concat angelia-server--env-script
+                               "; angelia_env </dev/null >&2; r=$?; "
+                               "for n in $(compgen -e); do "
+                               "printf \"%s=%s\\0\" \"$n\" \"${!n}\"; done; exit $r"))
+                 :filter (lambda (_p bytes) (push bytes out))
+                 :sentinel
+                 (lambda (p _event)
+                   (unless (process-live-p p)
+                     (cancel-timer timer)
+                     (while (accept-process-output stderr 0 nil t))
+                     (delete-process stderr)
+                     (tempus-log-since "env/load" start)
+                     (angelia-server--env-loaded
+                      env (apply #'concat (nreverse out))
+                      (and (eq (process-status p) 'exit) (eql (process-exit-status p) 0))
+                      (apply #'concat (nreverse err)))))))
+          (setq timer (run-at-time angelia-server--env-limit-seconds nil
+                                   #'delete-process
+                                   (angelia-server--env-process env))))
+      (error
+       (delete-process stderr)
+       (angelia-server--env-loaded env "" nil (error-message-string failure))))))
+
+(defun angelia-server--with-env (mode dir fn)
+  "Call FN with the `angelia-server--env' of the project around DIR.
+It is nil if there is none, or if MODE, sent by the client, is not \"wait\" or
+\"ready\".  With \"ready\" FN gets nil, too, when the environment is not loaded yet;
+with \"wait\" FN is called later then.  Return non-nil if FN has been called."
+  (let* ((markers (and (member mode '("wait" "ready"))
+                       (angelia-server--env-find-markers dir)))
+         (root (caar markers))
+         (stamps (mapcar #'cdr markers)))
+    (if (null root)
+        (progn (funcall fn nil) t)
+      (let ((env (or (gethash root angelia-server--envs)
+                     (puthash root (angelia-server--env-create :root root)
+                              angelia-server--envs))))
+        (unless (or (angelia-server--env-process env)
+                    (angelia-server--env-fresh-p env stamps))
+          (angelia-server--env-load env stamps))
+        (cond ((null (angelia-server--env-process env)) (funcall fn env) t)
+              ((equal mode "ready") (funcall fn nil) t)
+              (t (push fn (angelia-server--env-waiters env)) nil))))))
+
+(defmacro angelia-server--in-env (env &rest body)
+  "Run BODY so that the processes it starts get ENV, or our own environment if nil."
+  (declare (indent 1))
+  `(let* ((process-environment (if ,env (angelia-server--env-environment ,env)
+                                 process-environment))
+          ;; `make-process' looks for programs here, not in PATH.
+          (exec-path (if ,env (append (parse-colon-path (getenv "PATH"))
+                                      (list exec-directory))
+                       exec-path)))
+     ,@body))
+
+(defun angelia-server--send-env-event (conn session state dir &optional text)
+  "Tell the client that waits for SESSION that the environment of DIR is in STATE.
+STATE is \"loading\" or \"error\", and TEXT the error."
+  (let ((p (make-hash-table :test #'equal)))
+    (puthash "state" state p)
+    (puthash "dir" dir p)
+    (when text (puthash "text" (decode-coding-string text 'utf-8 t) p))
+    (angelia-server--send-session-event conn session "env" p)))
+
+(defun angelia-server--send-env-error (conn session env)
+  "Report on SESSION if ENV, which may be nil, did not load properly."
+  (when (and env (angelia-server--env-error env))
+    (angelia-server--send-env-event conn session "error" (angelia-server--env-root env)
+                                    (angelia-server--env-error env))))
+
+(defun angelia-server--env-reload (_conn _params)
+  "Forget all project environments, so that they are loaded again when needed."
+  (let (loading)
+    (maphash (lambda (root env)
+               (when (angelia-server--env-process env) (push (cons root env) loading)))
+             angelia-server--envs)
+    (clrhash angelia-server--envs)
+    ;; These are as good as new, and have others waiting.
+    (pcase-dolist (`(,root . ,env) loading) (puthash root env angelia-server--envs)))
+  t)
+
+(angelia-server-register-method "env/reload" #'angelia-server--env-reload)
+
+;; ---------------------------------------------------------------------------
 ;; Built-in handlers.
 
 (defun angelia-server--builtin-ping (_conn _params)
@@ -570,19 +826,23 @@ People type passwords there."
     (puthash "hostname" (or (system-name) "") h)
     h))
 
-(defun angelia-server--builtin-path-index (_conn _params)
-  "Reply with PATH and the executables in it, so the client need not probe.
-Returns {path: [DIR...], dirs: {DIR: [NAME...]}}."
-  (let ((dirs (make-hash-table :test #'equal))
-        (result (make-hash-table :test #'equal))
-        (path (delete-dups
-               (delq nil
-                     (mapcar (lambda (d)
-                               (and (file-name-absolute-p d)
-                                    (directory-file-name (expand-file-name d))))
-                             (split-string (or (getenv "PATH") "")
-                                           path-separator t))))))
-    (dolist (dir path)
+(defun angelia-server--path-directories ()
+  "Return the directories in PATH, absolute and without duplicates."
+  (delete-dups
+   (delq nil
+         (mapcar (lambda (d)
+                   (and (file-name-absolute-p d)
+                        (directory-file-name (expand-file-name d))))
+                 (split-string (or (getenv "PATH") "") path-separator t)))))
+
+(defun angelia-server--path-index (env known)
+  "Return PATH in ENV and the executables in it, see `builtin-path-index'.
+With KNOWN leave out the directories that are in PATH without ENV."
+  (let* ((dirs (make-hash-table :test #'equal))
+         (result (make-hash-table :test #'equal))
+         (usual (and known (angelia-server--path-directories)))
+         (path (angelia-server--in-env env (angelia-server--path-directories))))
+    (dolist (dir (cl-set-difference path usual :test #'equal))
       (puthash dir
                (vconcat
                 (let ((default-directory (file-name-as-directory dir)))
@@ -593,6 +853,32 @@ Returns {path: [DIR...], dirs: {DIR: [NAME...]}}."
                dirs))
     (puthash "path" (vconcat path) result)
     (puthash "dirs" dirs result)
+    result))
+
+(defun angelia-server--builtin-path-index (conn params)
+  "Reply with PATH and the executables in it, so the client need not probe.
+Returns {path: [DIR...], dirs: {DIR: [NAME...]}}.  Optional PARAMS:
+  cwd, project-env  use the environment of the project there; see `proc/exec'.
+  known             the client knows the directories that are in PATH anyway.
+If that environment has to be loaded first, returns {session} instead, a session
+that ends when it is there."
+  (let* ((params (if (hash-table-p params) params (make-hash-table)))
+         (dir (or (gethash "cwd" params) "~"))
+         (known (eq t (gethash "known" params)))
+         result session)
+    (unless (angelia-server--with-env
+             (gethash "project-env" params) dir
+             (lambda (env)
+               (if (null session)
+                   (setq result (angelia-server--path-index env known))
+                 (when (gethash session angelia-server--sessions)
+                   (angelia-server--send-env-error conn session env)
+                   (angelia-server--end-session conn session)))))
+      (setq session (angelia-server--make-session-id)
+            result (make-hash-table :test #'equal))
+      (angelia-server--register-session session (list :kind 'env))
+      (angelia-server--send-env-event conn session "loading" dir)
+      (puthash "session" session result))
     result))
 
 (defun angelia-server--builtin-info (_conn _params)
@@ -1798,8 +2084,12 @@ PARAMS keys (all but `argv' optional):
   cwd    working directory.
   env    hash-table of extra environment variables.
   stdin  base64-encoded bytes written to the process's stdin and EOF'd.
+  project-env  \"wait\" to run in the environment of the project around `cwd',
+         \"ready\" to do so only if it is loaded already.
 
-Returns `{session, pid}'.  Emits these `session/event' notifications:
+Returns `{session, pid}'; pid is null if the environment is being loaded, and the
+command starts when that is done.  Emits these `session/event' notifications:
+  kind=env    {state: \"loading\"|\"error\", dir: STR, text: STR}
   kind=stdout {data: BASE64}
   kind=stderr {data: BASE64}
   kind=exit   {code: N|null, signal: STR|null, event: STR}
@@ -1817,7 +2107,60 @@ the two streams can be reported separately."
                  (cl-every #'stringp raw-argv))
       (error "proc/exec: `argv' must be a non-empty vector of strings"))
     (let* ((session (angelia-server--make-session-id))
-           (process-environment
+           (dir (if (stringp cwd) (file-name-as-directory cwd) default-directory))
+           (mode (and (hash-table-p params) (gethash "project-env" params)))
+           (result (make-hash-table :test #'equal))
+           (late nil))
+      (puthash "session" session result)
+      (puthash "pid" :null result)
+      (unless (angelia-server--with-env
+               mode dir
+               (lambda (project)
+                 (if (not late)
+                     (puthash "pid"
+                              (angelia-server--exec-start
+                               conn session raw-argv dir project env stdin-b64)
+                              result)
+                   (angelia-server--exec-start-late
+                    conn session raw-argv dir project env stdin-b64))))
+        (setq late t)
+        (angelia-server--register-session session (list :kind 'proc-exec :waiting t))
+        (angelia-server--send-env-event conn session "loading" dir))
+      result)))
+
+(defun angelia-server--exec-start-late (conn session argv dir project env stdin)
+  "Do `angelia-server--exec-start' for SESSION, which the client already knows.
+Then pass on the input that has arrived meanwhile."
+  (when-let ((state (gethash session angelia-server--sessions)))
+    (condition-case err
+        (progn
+          (angelia-server--exec-start conn session argv dir project env stdin)
+          (dolist (params (reverse (plist-get state :input)))
+            (angelia-server--proc-exec-stdin conn params)))
+      (error
+       ;; Too late for an error reply.  This is what a shell would do.
+       (angelia-server--log-error err)
+       (let ((p (make-hash-table :test #'equal)))
+         (puthash "data" (base64-encode-string
+                          (encode-coding-string
+                           (concat (error-message-string err) "\n") 'utf-8 t)
+                          t)
+                  p)
+         (angelia-server--send-session-event conn session "stderr" p))
+       (let ((p (make-hash-table :test #'equal)))
+         (puthash "code" 127 p)
+         (puthash "signal" :null p)
+         (puthash "event" "exited abnormally with code 127" p)
+         (angelia-server--send-session-event conn session "exit" p))
+       (angelia-server--end-session conn session)))))
+
+(defun angelia-server--exec-start (conn session argv dir project env stdin-b64)
+  "Start ARGV in DIR for `proc/exec' as SESSION of CONN; return its PID.
+PROJECT is the project environment or nil, ENV a hash table of variables that are
+set on top of it, and STDIN-B64 the input, if all of it is known."
+  (angelia-server--send-env-error conn session project)
+  (angelia-server--in-env project
+    (let* ((process-environment
             (if (hash-table-p env)
                 (let ((envs (copy-sequence process-environment)))
                   (maphash (lambda (k v)
@@ -1825,9 +2168,7 @@ the two streams can be reported separately."
                            env)
                   envs)
               process-environment))
-           (default-directory (or (and (stringp cwd)
-                                       (file-name-as-directory cwd))
-                                  default-directory))
+           (default-directory dir)
            (stderr-pipe
             (make-pipe-process
              :name (format "angelia-exec-stderr-%s" session)
@@ -1842,7 +2183,7 @@ the two streams can be reported separately."
            (proc
             (make-process
              :name (format "angelia-exec-%s" session)
-             :command raw-argv
+             :command argv
              :coding 'binary
              :connection-type 'pipe
              :noquery t
@@ -1888,10 +2229,7 @@ the two streams can be reported separately."
           (when (> (length bytes) 0)
             (process-send-string proc bytes)))
         (process-send-eof proc))
-      (let ((result (make-hash-table :test #'equal)))
-        (puthash "session" session result)
-        (puthash "pid" (process-id proc) result)
-        result))))
+      (process-id proc))))
 
 (defun angelia-server--proc-exec-stdin (_conn params)
   "Write PARAMS->data (base64) to the stdin of PARAMS->session.
@@ -1905,13 +2243,17 @@ Returns `{accepted: N}'."
       (error "proc/exec-stdin: unknown or wrong-kind session: %S" session))
     (let ((proc (plist-get state :process))
           (n 0))
-      (when (stringp b64)
-        (let ((bytes (base64-decode-string b64)))
-          (when (> (length bytes) 0)
-            (process-send-string proc bytes))
-          (setq n (length bytes))))
-      (when (and eof (not (eq eof :false)))
-        (process-send-eof proc))
+      (if (plist-get state :waiting)
+          ;; Not started yet; see `angelia-server--exec-start-late'.
+          (puthash session (plist-put state :input (cons params (plist-get state :input)))
+                   angelia-server--sessions)
+        (when (stringp b64)
+          (let ((bytes (base64-decode-string b64)))
+            (when (> (length bytes) 0)
+              (process-send-string proc bytes))
+            (setq n (length bytes))))
+        (when (and eof (not (eq eof :false)))
+          (process-send-eof proc)))
       (let ((h (make-hash-table :test #'equal)))
         (puthash "accepted" n h)
         h))))

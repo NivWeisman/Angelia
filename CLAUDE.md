@@ -16,12 +16,14 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - `lisp/angelia-client-config.el` — optional: deploy + load a dedicated server config file (`angelia-server-config-file`) into the `--batch -Q` backend for custom methods / projects / LSP declarations. Re-applied on reconnect via `angelia-client-after-connect-functions`.
 - `lisp/angelia-client-vterm.el` — what vterm needs beyond a pty: remote shell, directory tracking, copy mode.
 - `lisp/angelia-client-git.el` — sends the git commands VC is about to run ahead of time, in one go.
+- `lisp/angelia-client-env.el` — project environments (direnv, mise, asdf) for remote programs.
 - `lisp/tempus.el` — standalone, zero-dependency timing utility (`tempus-measure`). Canonical source; the server **inlines** an equivalent copy in `angelia-server.el` (single-file deploy, see Tempus rule below).
 - `tests/test-server-unit.el` (Layer 0) — no SSH.
 - `tests/test-transport.el` (Layer 1) — SSH localhost.
 - `tests/test-file-ops.el` (Layer 2) — find-file / dired / large file.
 - `tests/test-remote.el` — end-to-end behaviour, touching the target only through Angelia; also `make test-remote HOST=myhost [DIR=/dir]` against a real host, confined to one new directory.
 - `tests/test-resilience.el` (Layer 3) — cut and frozen links, shared login, auto-save, persistent server, several Emacsen at once. Do not run it next to Layer 1, which deletes the deployed server file.
+- `tests/test-env.el` — project environments; the parts that need the real direnv or mise are skipped without them.
 - `tests/test-lsp-mode.el` — the real lsp-mode against `tests/fake-lsp-server.el`; skipped unless lsp-mode is on `load-path`.
 - `tests/test-tty.el` — terminals for other packages, with and without the persistent server; the vterm part is skipped unless vterm and its module are on `load-path`.
 - `tests/test-helpers.el`, `tests/run-all.el` — shared utilities and runner.
@@ -49,6 +51,13 @@ A split-client Emacs Remote-SSH package, like VS Code's Remote-SSH. Local Emacs 
 - **Bind `default-directory` to a local directory** around anything that starts a local process such as ssh; from a remote one Emacs asks the file handler, which connects, which starts ssh.
 
 - **Never wait for a host known to be in trouble.** `angelia-client--ready` is the only place that waits for one, briefly and once per outage. Reconnecting is a state machine (`angelia-client--step`) that must not block; the background drives it from timers.
+
+## Project environments
+
+- The server loads an environment in a process of its own and never waits for it (direnv with nix takes minutes). Start programs that belong to a project through `angelia-server--with-env` and `angelia-server--in-env`.
+- Programs started over their own ssh session load it with `angelia-client-env--shell-prefix`. The shell function exists twice, in the server and the client: **edit both copies together**.
+- Never allow or trust a project's files for the user.
+- Values may be secrets: do not log them or put them on a command line.
 
 ## Persistent server (`angelia-client-persistent-server`, off by default)
 

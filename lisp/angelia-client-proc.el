@@ -16,6 +16,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'angelia-client)
+(require 'angelia-client-env)
 
 ;; ---------------------------------------------------------------------------
 ;; Process handle.
@@ -359,6 +360,8 @@ unibyte strings; for unbounded output use the async path instead."
          (exit-info nil))
     (puthash "argv" (vconcat argv) params)
     (when cwd (puthash "cwd" cwd params))
+    (when-let ((mode (and cwd (angelia-client-env--mode))))
+      (puthash "project-env" mode params))
     (when env
       (let ((h (make-hash-table :test #'equal)))
         (cl-loop for (k v) on env by #'cddr
@@ -379,6 +382,7 @@ unibyte strings; for unbounded output use the async path instead."
        conn session
        (lambda (kind p)
          (pcase kind
+           ("env" (angelia-client-env--event host p))
            ("stdout"
             (push (base64-decode-string (plist-get p :data))
                   stdout-acc))
@@ -451,6 +455,8 @@ string and delete the pipe (so `process-status' flips to closed and
     (when sentinel (set-process-sentinel proc sentinel))
     (puthash "argv" (vconcat argv) params)
     (when cwd (puthash "cwd" cwd params))
+    (when-let ((mode (and cwd (angelia-client-env--mode))))
+      (puthash "project-env" mode params))
     (when env
       (let ((h (make-hash-table :test #'equal)))
         (cl-loop for (k v) on env by #'cddr
@@ -474,6 +480,7 @@ string and delete the pipe (so `process-status' flips to closed and
        conn session
        (lambda (kind p)
          (pcase kind
+           ("env" (angelia-client-env--event host p))
            ((or "stdout" "stderr")
                           (let ((bytes (base64-decode-string
                                         (plist-get p :data)))

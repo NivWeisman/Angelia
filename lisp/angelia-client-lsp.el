@@ -79,8 +79,16 @@ ARGS are further `make-process' keywords and take precedence.
 The remote command is built with `angelia-client--login-wrap', so HOST's own
 login shell loads its login environment (PATH, etc.) before exec-ing the
 language server -- the same path Angelia uses everywhere else.  LSP-COMMAND
-must contain no single quotes (a csh login-wrap constraint)."
+must contain no single quotes (a csh login-wrap constraint).
+
+If `default-directory' is on HOST, as it is when eglot and lsp-mode call this for
+a project, the server runs there, in the environment of that project."
   (angelia-client--log "lsp: spawn host=%s cmd=%s" host lsp-command)
+  (let ((here (angelia-client-files--parse default-directory)))
+    (when (equal host (car here))
+      (angelia-client-env--check host (cdr here))
+      (setq lsp-command (format "cd %s; %s%s" (angelia-client--quote-dir (cdr here))
+                                (angelia-client-env--shell-prefix) lsp-command))))
   ;; ssh is a local program: from a remote `default-directory' Emacs would ask
   ;; the file handler where to run it.
   (let ((default-directory temporary-file-directory))
